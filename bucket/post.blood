@@ -173,3 +173,17 @@ priv fn sign_policy(c: s3.sigv4.Credentials, location: str, day: str, policy: st
 priv fn hmac(key: [u8], data: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { s3.sigv4.Error } {
     crypto.hmac.sha256(key, data) catch { _ => fail oops(.Crypto, "HMAC-SHA-256 computation failed") }
 }
+
+/// Sends the form with `fields` added (the page's and the user's) and `file`, as a browser's `multipart/form-data` POST does,
+/// to whichever server the form is for.
+pub fn Form.submit(form: Form, fields: [(str, str)], file: [u8]) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let boundary = "----blood-s3-boundary"
+    let body = std.bytes.Bytes.new()
+    for (name, value) in form.fields { body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${name}\"\r\n\r\n${value}\r\n") }
+    for (name, value) in fields { body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${name}\"\r\n\r\n${value}\r\n") }
+    body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"file\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    body.push_bytes(file)
+    body.push_str("\r\n--${boundary}--\r\n")
+    let req = http.ClientRequest.post(form.url).with_header("Content-Type", "multipart/form-data; boundary=${boundary}")?
+    http.Client.execute(req.with_bytes_body(std.bytes.Bytes.into_vec(move body)))?
+}

@@ -1,4 +1,5 @@
-/// Setting a bucket up, as an emulator needs in development and tests: a real bucket is its owner's to make.
+/// Setting a bucket up and taking it down, as an emulator needs in development and tests, and a test against AWS in a bucket of
+/// its own: a real bucket is otherwise its owner's to make.
 namespace bucket
 
 /// What browsers from `origins` may do with the bucket's URLs (a CORS rule). A form's POST doesn't need one; a `PUT` to a
@@ -15,17 +16,60 @@ pub struct CorsRule {
     pub max_age_s: Option<u32> = .None
 }
 
-/// Makes the bucket. One that's there already is made.
+/// Makes the bucket in its region. One that's there already and the keys' own is made; one that someone else has is
+/// `Refused { status: 409, code: "BucketAlreadyExists" }`.
 pub fn Bucket.create(b: Bucket) needs { http.Client, std.sys.Clock, crypto.Crypto } fails { Error } {
-    let r = exchange(http.ClientRequest.put(signed(b, .Put, "", [], OWN)?), TIMEOUT)?
-    if !r.is_ok() && r.status != 409 { fail refusal(r) }
+    let req = http.ClientRequest.put(signed(b, .Put, "", [], OWN)?)
+    // AWS makes a bucket in `us-east-1` unless told otherwise, and refuses to be told `us-east-1`.
+    let r = exchange(if b.location == US_EAST_1 { req } else { req.with_text_body(location_body(b.location)?) }, TIMEOUT)?
+    if r.is_ok() { return }
+    let e = refusal(r)
+    if e != (Error.Refused { status: 409, code: "BucketAlreadyOwnedByYou" }) { fail e }
+}
+
+priv const US_EAST_1: str = "us-east-1"
+
+/// The body of CreateBucket outside `us-east-1`.
+priv fn location_body(location: str) -> str fails { Error } {
+    let w = xml.Writer.new()
+    try {
+        w.begin_element("CreateBucketConfiguration")?
+        w.attr("xmlns", S3_XMLNS)?
+        w.text_element("LocationConstraint", location)?
+        w.end_element()?
+        w.finish()?
+    } catch { _ => fail .Strange("the location as XML") }
+}
+
+/// Deletes the bucket and all that's in it: its objects, and the parts of the uploads that weren't finished or dropped. For
+/// tests that make a bucket of their own. One that isn't there is deleted already.
+pub fn Bucket.drop(b: Bucket) needs { http.Client, std.sys.Clock, crypto.Crypto } fails { Error } {
+    // Each listing gives up to 1000, and only what's left.
+    loop {
+        let r = exchange(http.ClientRequest.get(signed(b, .Get, "", [("uploads", "")], OWN)?), TIMEOUT)?
+        if r.status == 404 { return }
+        if !r.is_ok() { fail refusal(r) }
+        let keys = texts(r.body.view_of(), "Key")?
+        let ids = texts(r.body.view_of(), "UploadId")?
+        if keys.len() != ids.len() { fail .Strange("an upload without a key or an id") }
+        if ids.is_empty() { break }
+        for i in 0..ids.len() { abort_upload(b, Upload { key: keys[i].clone(), id: ids[i].clone() }, TIMEOUT)? }
+    }
+    loop {
+        let keys = texts(send(http.ClientRequest.get(signed(b, .Get, "", [("list-type", "2")], OWN)?), TIMEOUT)?.view_of(), "Key")?
+        if keys.is_empty() { break }
+        for k in keys { delete_object(b, k, TIMEOUT)? }
+    }
+    let r = exchange(http.ClientRequest.delete(signed(b, .Delete, "", [], OWN)?), TIMEOUT)?
+    if !r.is_ok() && r.status != 404 { fail refusal(r) }
 }
 
 /// Replaces the bucket's CORS rules.
 pub fn Bucket.put_cors(b: Bucket, rules: [CorsRule]) needs { http.Client, std.sys.Clock, crypto.Crypto } fails { Error } {
     let body = cors_body(rules)?
     let md5 = std.enc.base64_str(std.crypto.md5(std.bytes.of_str(body).view_of()), .Standard)
-    let req = with_header(http.ClientRequest.put(signed(b, .Put, "", [("cors", "")], OWN)?), "Content-MD5", md5)?
+    // AWS refuses it unsigned.
+    let req = with_header(http.ClientRequest.put(signed_with(b, .Put, "", [("cors", "")], [("Content-MD5", md5.clone())], OWN)?), "Content-MD5", md5)?
     let _ = send(req.with_text_body(body), TIMEOUT)?
 }
 

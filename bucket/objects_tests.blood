@@ -42,6 +42,36 @@ test "a head gives the size, the type and the metadata, and nothing when there's
     }
 }
 
+test "metadata that AWS writes as several encoded words is read as one text" {
+    // What AWS gave back for a title sent in a form, in three words.
+    let aws = "=?UTF-8?Q?Zo=C3=AB_=F0=9F=8E=89_ok_and_a_very_long_tit?= =?UTF-8?Q?le_that_goes_on_and_on,_with_=C3=BC?= =?UTF-8?Q?mlauts_here_and_there,_past_seventy-five_characters_for_sure?="
+    assert header_text(aws) == "Zoë 🎉 ok and a very long title that goes on and on, with ümlauts here and there, past seventy-five characters for sure"
+    // A character split between two words.
+    assert header_text("=?utf-8?q?Zo=C3?=  =?UTF-8?B?qw==?=") == "Zoë"
+    assert header_text(" plain text ") == "plain text"
+    assert header_text("=?UTF-8?B?Wm/Dqw==?= and more") == "=?UTF-8?B?Wm/Dqw==?= and more"
+    assert header_text("=?ISO-8859-1?Q?Zo=EB?=") == "=?ISO-8859-1?Q?Zo=EB?="
+    assert header_text("") == ""
+}
+
+test "metadata is written so that it's read back as it was" {
+    for v in ["sam", "", "Zoë 🎉", "=?UTF-8?B?Wm/Dqw==?=", "tab\there", "a=?b"] {
+        assert header_text(header_word(v)) == v
+    }
+    assert header_word("Jump! (1/2)") == "Jump! (1/2)"
+    assert header_word("Zoë") == "=?UTF-8?B?Wm/Dqw==?="
+}
+
+test "a put sends its metadata in the query, where it's signed" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited, Objects.Live(stub_bucket(), TIMEOUT) } {
+        http.ClientStubCtrl.set_default_reply(.Some(reply(200, "")))
+        Objects.put("k", std.bytes.of_str("a").view_of(), "text/plain", [("Title", "Zoë"), ("by", "sam")])?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == .Put && sent[0].headers.get("Content-Type") == .Some("text/plain")
+        assert sent[0].url.contains("&x-amz-meta-by=sam&x-amz-meta-title=%3D%3FUTF-8%3FB%3FWm%2FDqw%3D%3D%3F%3D&")
+    }
+}
+
 test "a range is read, nothing past the end, and no more than asked" {
     provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited, Objects.Live(stub_bucket(), TIMEOUT) } {
         http.ClientStubCtrl.set_default_reply(.Some(reply(206, "abcdef")))
@@ -125,6 +155,16 @@ test "a listing is read" {
     assert try { read_parts(std.bytes.of_str("<a><PartNumber>1</PartNumber><Size>1</Size></a>"))? }.is_err()
 }
 
+test "a bucket outside us-east-1 is made with its location" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited } {
+        http.ClientStubCtrl.set_default_reply(.Some(reply(200, "")))
+        Bucket { location: "eu-west-1", ..stub_bucket() }.create()?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == .Put && sent[0].url.starts_with("http://127.0.0.1:4566/examplebucket?")
+        assert sent[0].body == .Text { data: "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>eu-west-1</LocationConstraint></CreateBucketConfiguration>" }
+    }
+}
+
 test "CORS rules are written as S3 reads them" {
     let body = cors_body([CorsRule { origins: ["http://localhost:8080"], methods: [.Put, .Get], max_age_s: .Some(600) }])?
     assert body == "<CORSConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><CORSRule><AllowedOrigin>http://localhost:8080</AllowedOrigin><AllowedMethod>PUT</AllowedMethod><AllowedMethod>GET</AllowedMethod><AllowedHeader>*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>600</MaxAgeSeconds></CORSRule></CORSConfiguration>"
@@ -134,12 +174,15 @@ test "a bucket that's there already is made, and CORS goes with its digest" {
     provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited } {
         http.ClientStubCtrl.set_default_reply(.Some(reply(409, "<Error><Code>BucketAlreadyOwnedByYou</Code></Error>")))
         stub_bucket().create()?
+        assert http.ClientStubCtrl.requests()[0].body == .Empty
+        http.ClientStubCtrl.set_default_reply(.Some(reply(409, "<Error><Code>BucketAlreadyExists</Code></Error>")))
+        assert try { stub_bucket().create()? } == .Err(.Refused { status: 409, code: "BucketAlreadyExists" })
         http.ClientStubCtrl.set_default_reply(.Some(reply(403, "<Error><Code>AccessDenied</Code></Error>")))
         assert try { stub_bucket().create()? } == .Err(.Refused { status: 403, code: "AccessDenied" })
         http.ClientStubCtrl.set_default_reply(.Some(reply(200, "")))
         stub_bucket().put_cors([CorsRule { origins: ["*"], methods: [.Get] }])?
         let sent = http.ClientStubCtrl.requests()
-        assert sent[0].url.starts_with("http://127.0.0.1:4566/examplebucket?") && sent[2].url.contains("&cors=&")
-        assert sent[2].headers.get("Content-MD5").is_some()
+        assert sent[0].url.starts_with("http://127.0.0.1:4566/examplebucket?") && sent[3].url.contains("&cors=&")
+        assert sent[3].headers.get("Content-MD5") == .Some("J3TxzV8GpQHibOTColCVcg==") && sent[3].url.contains("&X-Amz-SignedHeaders=content-md5%3Bhost&")
     }
 }

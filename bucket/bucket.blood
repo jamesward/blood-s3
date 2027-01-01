@@ -83,13 +83,22 @@ pub fn Bucket.path(b: Bucket, key: str) -> str {
 pub fn Bucket.presign(b: Bucket, method: http.Method, key: str, params: [(str, str)], expires: Expiry, now: std.time.Timestamp) -> str
 needs { crypto.Crypto }
 fails { BadEndpoint, s3.sigv4.Error } {
+    presign_with(b, method, key, params, [], expires, now)?
+}
+
+/// `Bucket.presign`, with the values of these headers signed too: the request must send them. S3 wants `Content-MD5` signed.
+priv fn presign_with(b: Bucket, method: http.Method, key: str, params: [(str, str)], headers: [(str, str)], expires: Expiry, now: std.time.Timestamp) -> str
+needs { crypto.Crypto }
+fails { BadEndpoint, s3.sigv4.Error } {
     let (scheme, _) = b.address()?
     let host = b.host()?
+    let signed: Vec<(str, str)> = [("host", host.clone())]
+    for (name, value) in headers { signed.push((std.text.ascii_lower_str(name), value.clone())) }
     let input = s3.sigv4.SignInput {
         method: http.method_name(method)
         path: b.path(key)
         query: std.slice.to_vec(params)
-        headers: [("host", host.clone())]
+        headers: signed
         payload: .Unsigned
         timestamp: now
     }

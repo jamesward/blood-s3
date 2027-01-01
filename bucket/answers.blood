@@ -32,19 +32,28 @@ priv fn walk(body: [u8], f: (str, str) -> ()) fails { Error } {
     }
 }
 
-/// A header's value as text: as it is, or decoded when it's an encoded word of RFC 2047 (`=?UTF-8?B?...?=` or `=?UTF-8?Q?...?=`),
-/// as S3 gives back metadata that isn't ASCII.
+/// A header's value as text: as it is, or decoded when it's encoded words of RFC 2047 (`=?UTF-8?B?...?=` or `=?UTF-8?Q?...?=`),
+/// as S3 gives back metadata that isn't ASCII. S3 writes a long value as several words with a space between them, which isn't
+/// part of the text.
 priv fn header_text(raw: str) -> str {
     let t = raw.trim()
-    let lower = std.text.ascii_lower_str(t)
-    if !lower.starts_with("=?utf-8?") || !t.ends_with("?=") || t.len() < 12 || t.byte(9) != '?' { return t.clone() }
-    let how = lower.byte(8)
-    let inner: str = t[10..t.len() - 2].clone()
-    if how == 'b' {
-        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(inner).view_of(), .Standard) catch { std.Malformed { .. } => return t.clone() }
-        return std.text.from_utf8_lossy(bytes.view_of()).clone()
+    let out = std.bytes.Bytes.new()
+    for w in t.split(" ") {
+        if w.is_empty() { continue }
+        let .Some(bytes) = word_bytes(w) else { return t.clone() }
+        out.push_bytes(bytes)
     }
-    if how != 'q' { return t.clone() }
+    std.text.from_utf8_lossy(out.view_of()).clone()
+}
+
+/// The bytes of one encoded word, or `None` when `w` isn't one.
+priv fn word_bytes(w: str) -> Option<Vec<u8>> {
+    let lower = std.text.ascii_lower_str(w)
+    if !lower.starts_with("=?utf-8?") || !w.ends_with("?=") || w.len() < 12 || w.byte(9) != '?' { return .None }
+    let how = lower.byte(8)
+    let inner: str = w[10..w.len() - 2].clone()
+    if how == 'b' { return (try std.enc.base64_decode_vec(std.bytes.of_str(inner).view_of(), .Standard)).ok() }
+    if how != 'q' { return .None }
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < inner.len() {
@@ -57,7 +66,20 @@ priv fn header_text(raw: str) -> str {
         else { out.push_byte(c) }
         i += 1
     }
-    std.text.from_utf8_lossy(out.view_of()).clone()
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// `value` as a header carries it and `header_text` reads it back: as it is, or as an encoded word (`=?UTF-8?B?...?=`) when it
+/// has what isn't printable ASCII, or `=?`. AWS decodes the word, keeps the text without spaces at its ends, and gives it back
+/// as encoded words of its own (`=?UTF-8?Q?...?=`) when it isn't ASCII.
+priv fn header_word(value: str) -> str {
+    let plain = !value.contains("=?")
+    for i in 0..value.len() {
+        if !plain || value.byte(i) < 0x20 || value.byte(i) > 0x7e {
+            return "=?UTF-8?B?${std.enc.base64_str(std.bytes.of_str(value), .Standard)}?="
+        }
+    }
+    value.clone()
 }
 
 /// What S3 says of an object in the headers of its answer.

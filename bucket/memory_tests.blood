@@ -48,8 +48,9 @@ test "a memory bucket's URLs put and get, and what's put, deleted or replaced is
         let got = Objects.get_url("show 1/a+b.txt", Overrides {}, 60)?
         assert ObjectsCtrl.fetch(got) == .Some(std.bytes.of_str("hello"))
         assert Objects.head("show 1/a+b.txt")? is .Some(h) && h.content_type == .Some("text/plain")
-        Objects.put("show 1/a+b.txt", std.bytes.of_str("bye").view_of(), "text/markdown")?
+        Objects.put("show 1/a+b.txt", std.bytes.of_str("bye").view_of(), "text/markdown", [("Title", " Zoë ")])?
         assert ObjectsCtrl.fetch(got) == .Some(std.bytes.of_str("bye"))
+        assert Objects.head("show 1/a+b.txt")? is .Some(h) && h.meta == [("title", "Zoë")] && h.meta_value("TITLE") == .Some("Zoë")
         Objects.delete("show 1/a+b.txt")?
         Objects.delete("show 1/a+b.txt")?
         assert ObjectsCtrl.fetch(got).is_none() && Objects.head("show 1/a+b.txt")?.is_none()

@@ -23,8 +23,8 @@ pub enum Error {
 pub struct Head {
     pub size: u64
     pub content_type: Option<str>
-    /// The object's `x-amz-meta-*`, by name without `x-amz-meta-` and in lower case, as they were sent: S3 gives back encoded
-    /// words (RFC 2047) for what isn't ASCII, and they're decoded.
+    /// The object's `x-amz-meta-*`, by name without `x-amz-meta-` and in lower case, as they were sent but for spaces at their
+    /// ends, which S3 drops: it gives back encoded words (RFC 2047) for what isn't ASCII, and they're decoded.
     pub meta: Vec<(str, str)>
 }
 
@@ -46,8 +46,9 @@ pub shareable service Objects {
     fn head(key: str) -> Option<Head> fails { Error }
     /// The bytes of `key` from `from`, at most `most`: fewer at its end, none past it.
     fn read(key: str, from: u64, most: u64) -> Vec<u8> fails { Error }
-    /// Puts `bytes` at `key`, to be served as `content_type`.
-    fn put(key: str, bytes: [u8], content_type: str) fails { Error }
+    /// Puts `bytes` at `key`, to be served as `content_type`, with `meta` as its `x-amz-meta-*` (by name without
+    /// `x-amz-meta-`), which `head` gives back.
+    fn put(key: str, bytes: [u8], content_type: str, meta: [(str, str)] = []) fails { Error }
     /// Deletes `key`. One that isn't there is deleted already.
     fn delete(key: str) fails { Error }
     /// A URL that gets `key` for `expires` seconds, answered as `response` says.
@@ -64,7 +65,7 @@ pub shareable service Objects {
 pub layer Objects.None: Objects {
     fn head(_key: str) -> Option<Head> fails { Error } { .None }
     fn read(_key: str, _from: u64, _most: u64) -> Vec<u8> fails { Error } { fail .NoBucket }
-    fn put(_key: str, _bytes: [u8], _content_type: str) fails { Error } { fail .NoBucket }
+    fn put(_key: str, _bytes: [u8], _content_type: str, _meta: [(str, str)]) fails { Error } { fail .NoBucket }
     fn delete(_key: str) fails { Error } {}
     fn get_url(_key: str, _response: Overrides, _expires: Expiry) -> str fails { Error } { fail .NoBucket }
     fn put_url(_key: str, _expires: Expiry) -> str fails { Error } { fail .NoBucket }
@@ -93,16 +94,15 @@ pub layer Objects.Live(move bucket: Bucket, timeout: http.ClientTimeout): Object
         if r.body.len() > most { r.body[0..most].to_vec() } else { r.body.clone() }
     }
 
-    fn put(key: str, bytes: [u8], content_type: str) fails { Error } {
-        let req = with_header(http.ClientRequest.put(signed(bucket, .Put, key, [], OWN)?), "Content-Type", content_type)?
+    fn put(key: str, bytes: [u8], content_type: str, meta: [(str, str)]) fails { Error } {
+        // In the query, where they're signed: S3 refuses `x-amz-*` headers that a presigned URL doesn't sign.
+        let params = [("${META}${std.text.ascii_lower_str(name)}", header_word(value)) for (name, value) in meta]
+        let req = with_header(http.ClientRequest.put(signed(bucket, .Put, key, params.view_of(), OWN)?), "Content-Type", content_type)?
         let r = exchange(req.with_bytes_body(bytes.to_vec()), timeout)?
         if !r.is_ok() { fail refusal(r) }
     }
 
-    fn delete(key: str) fails { Error } {
-        let r = exchange(http.ClientRequest.delete(signed(bucket, .Delete, key, [], OWN)?), timeout)?
-        if !r.is_ok() && r.status != 404 { fail refusal(r) }
-    }
+    fn delete(key: str) fails { Error } { delete_object(bucket, key, timeout)? }
 
     fn get_url(key: str, response: Overrides, expires: Expiry) -> str fails { Error } {
         bucket.get_url(key, response, expires, std.sys.Clock.wall()) catch {
@@ -123,6 +123,12 @@ pub layer Objects.Live(move bucket: Bucket, timeout: http.ClientTimeout): Object
     fn origin() -> str fails { Error } { bucket.origin() catch { BadEndpoint { endpoint } => fail bad_endpoint(endpoint) } }
 }
 
+/// DeleteObject, which succeeds for what isn't there (`404` from servers other than AWS).
+priv fn delete_object(b: Bucket, key: str, timeout: http.ClientTimeout) needs { http.Client, std.sys.Clock, crypto.Crypto } fails { Error } {
+    let r = exchange(http.ClientRequest.delete(signed(b, .Delete, key, [], OWN)?), timeout)?
+    if !r.is_ok() && r.status != 404 { fail refusal(r) }
+}
+
 /// `s3.sigv4`'s name for an endpoint it can't use.
 priv fn bad_endpoint(endpoint: str) -> Error {
     .Signing(s3.sigv4.Error { kind: .InvalidUrl, message: "the endpoint isn't http(s)://host[:port]: ${endpoint}" })
@@ -132,7 +138,14 @@ priv fn bad_endpoint(endpoint: str) -> Error {
 priv fn signed(b: Bucket, method: http.Method, key: str, params: [(str, str)], expires: Expiry) -> str
 needs { std.sys.Clock, crypto.Crypto }
 fails { Error } {
-    b.presign(method, key, params, expires, std.sys.Clock.wall()) catch {
+    signed_with(b, method, key, params, [], expires)?
+}
+
+/// A URL presigned from now for a request that sends these headers.
+priv fn signed_with(b: Bucket, method: http.Method, key: str, params: [(str, str)], headers: [(str, str)], expires: Expiry) -> str
+needs { std.sys.Clock, crypto.Crypto }
+fails { Error } {
+    presign_with(b, method, key, params, headers, expires, std.sys.Clock.wall()) catch {
         BadEndpoint { endpoint } => fail bad_endpoint(endpoint)
         s3.sigv4.Error { kind, message } => fail .Signing(s3.sigv4.Error { kind, message: message.clone() })
     }

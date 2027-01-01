@@ -1,0 +1,367 @@
+/// `bucket` against AWS S3 itself, each test in a new bucket of its own that it deletes after with all that's in it. They
+/// run only with `S3_LIVE=1` and keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, in `AWS_REGION` (`us-east-1` when
+/// it's not set), and return early otherwise, as in CI.
+///
+/// Their checks fail with `Error.Strange` rather than `assert`, whose failure ends the test without running what deletes the
+/// bucket. What they print is statuses, S3's error codes, keys and bucket names: never a URL, which holds the access key's id.
+namespace bucket
+
+/// A check that didn't hold: S3 answered what it shouldn't have.
+priv fn holds(ok: bool, what: str) fails { Error } { if !ok { fail .Strange(what.clone()) } }
+
+priv fn live() -> bool needs { std.sys.Env } { std.sys.Env.var("S3_LIVE") == .Some("1") }
+
+/// A new bucket in AWS, named `blood-s3-live-<random hex>`, with the keys of the environment.
+priv fn live_bucket() -> Bucket needs { std.sys.Env, std.sys.Random } fails { std.os.Errno } {
+    let location = std.sys.Env.var("AWS_REGION") ?? "us-east-1"
+    Bucket {
+        endpoint: "https://s3.${location}.amazonaws.com"
+        location
+        name: "blood-s3-live-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        credentials: s3.sigv4.Credentials {
+            access_key_id: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? ""
+            secret_access_key: std.Redacted.new(std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "")
+        }
+    }
+}
+
+/// Runs `body` with a new bucket, deletes the bucket and all that's in it after, also when `body` fails, and says what failed:
+/// `None` when nothing did. A test asserts that once the bucket is gone.
+priv fn in_live_bucket(body: Bucket -> Result<(), Error>) -> Option<str>
+needs { std.sys.Env, std.sys.Random, http.Client, std.sys.Clock, crypto.Crypto } {
+    let b = live_bucket() catch { e => return .Some("no bucket name: ${e}") }
+    b.create() catch { e => return .Some("making ${b.name}: ${e}") }
+    let outcome = body(b)
+    let failed: Option<str> = if outcome is .Err(e) { .Some("in ${b.name}: ${std.text.show(e)}") } else { .None }
+    b.drop() catch { e => return .Some("${failed ?? ""}; deleting ${b.name}: ${e}") }
+    failed
+}
+
+/// The same bucket with keys that aren't its.
+priv fn guessed(b: Bucket) -> Bucket {
+    Bucket { credentials: s3.sigv4.Credentials { access_key_id: b.credentials.access_key_id.clone(), secret_access_key: std.Redacted.new("guess") }, ..b.clone() }
+}
+
+/// The status and S3's error code of an answer, as the checks print them.
+priv fn said(r: http.ClientResponse) -> str {
+    let code = first_text(r.body.view_of(), "Code") ?? .None
+    "${r.status} ${code ?? ""}"
+}
+
+priv fn refused(r: http.ClientResponse, status: u16, code: str) -> bool { refusal(r) == .Refused { status, code: code.clone() } }
+
+/// What a browser gets for `req`. A failure says only its kind, as `exchange` does, not the URL.
+priv fn browse(move req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { Error } { exchange(move req, TIMEOUT)? }
+
+priv fn header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { Error } { with_header(move req, name, value)? }
+
+/// `form` sent as a browser does.
+priv fn post(form: Form, fields: [(str, str)], file: [u8]) -> http.ClientResponse needs { http.Client } fails { Error } {
+    form.submit(fields, file) catch {
+        http.ClientError.Request { kind, .. } => fail .Unreachable("${kind}")
+        http.ClientError.Response { kind, .. } => fail .Unreachable("${kind}")
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail .Strange("a form header")
+    }
+}
+
+priv fn nothing() -> Head { Head { size: 0, content_type: .None, meta: [] } }
+
+priv fn client() -> http.ClientReactorConfig { http.ClientReactorConfig.default() }
+
+@timeout(secs: 300)
+test "AWS: objects are put, described, read in ranges and deleted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited, http.Client.Reactor(client()) } {
+        if !live() { return }
+        let failed = in_live_bucket() { b => try {
+            provide { Objects.Live(b.clone(), TIMEOUT) } {
+                let key = "show 1/a+b é.txt"
+                holds(Objects.head(key)?.is_none(), "a head before the put")?
+                let meta: Vec<(str, str)> = [("Title", "Zoë's party 🎉"), ("by", "sam"), ("note", " spaced ")]
+                Objects.put(key, std.bytes.of_str("hello, world").view_of(), "text/plain", meta.view_of())?
+                let h = Objects.head(key)? ?? nothing()
+                holds(h.size == 12 && h.content_type == .Some("text/plain"), "head: ${std.text.show(h)}")?
+                // AWS drops the spaces at the ends.
+                let want: Vec<(str, str)> = [("by", "sam"), ("note", "spaced"), ("title", "Zoë's party 🎉")]
+                let got = h.meta.clone()
+                got.sort()
+                holds(got == want, "metadata: ${std.text.show(h.meta)}")?
+                holds(Objects.read(key, 7, 100)? == std.bytes.of_str("world"), "7..")?
+                holds(Objects.read(key, 0, 5)? == std.bytes.of_str("hello"), "0..5")?
+                holds(Objects.read(key, 10, 5)? == std.bytes.of_str("ld"), "10..15")?
+                holds(Objects.read(key, 12, 5)?.is_empty(), "12..17")?
+                holds(Objects.read(key, 1000, 5)?.is_empty(), "1000..1005")?
+                holds(Objects.read(key, 3, 0)?.is_empty(), "3..3")?
+                let missing = try { Objects.read("nothing", 0, 5)? }
+                holds(missing == .Err(.Refused { status: 404, code: "NoSuchKey" }), "a read of nothing: ${std.text.show(missing)}")?
+                Objects.delete(key)?
+                Objects.delete(key)?
+                Objects.delete("never there")?
+                holds(Objects.head(key)?.is_none(), "a head after the delete")?
+                holds(Objects.origin()? == "https://${b.name}.s3.${b.location}.amazonaws.com", "origin")?
+            }
+            provide { Objects.Live(guessed(b), TIMEOUT) } {
+                let put = try { Objects.put("k", [], "text/plain")? }
+                holds(put == .Err(.Refused { status: 403, code: "SignatureDoesNotMatch" }), "a put with a guessed key: ${std.text.show(put)}")?
+                let head = try { Objects.head("k")? }
+                holds(head == .Err(.Refused { status: 403, code: "" }), "a head with a guessed key: ${std.text.show(head)}")?
+            }
+        } }
+        std.test.assert_msg(failed.is_none(), failed ?? "")
+    }
+}
+
+@timeout(secs: 300)
+test "AWS: presigned URLs get with the type and the disposition asked for, and put" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited, http.Client.Reactor(client()) } {
+        if !live() { return }
+        let failed = in_live_bucket() { b => try {
+            provide { Objects.Live(b.clone(), TIMEOUT) } {
+                let key = "notes/a+b é.md"
+                let put = browse(header(http.ClientRequest.put(Objects.put_url(key, 60)?), "Content-Type", "text/markdown")?.with_bytes_body(std.bytes.of_str("# hi")))?
+                holds(put.status == 200, "a put to its URL: ${said(put)}")?
+                let h = Objects.head(key)? ?? nothing()
+                holds(h.size == 4 && h.content_type == .Some("text/markdown"), "head: ${std.text.show(h)}")?
+
+                let plain = browse(http.ClientRequest.get(Objects.get_url(key, Overrides {}, 60)?))?
+                holds(plain.status == 200 && plain.body == std.bytes.of_str("# hi") && plain.header("Content-Type") == .Some("text/markdown"), "get: ${said(plain)}")?
+                holds(plain.header("Content-Disposition").is_none(), "no disposition: ${std.text.show(plain.header("Content-Disposition"))}")?
+
+                let inline = browse(http.ClientRequest.get(Objects.get_url(key, Overrides { content_type: .Some("text/plain; charset=utf-8"), disposition: .Some(.Inline { filename: .None }) }, 60)?))?
+                holds(inline.status == 200 && inline.header("Content-Type") == .Some("text/plain; charset=utf-8"), "inline: ${said(inline)} ${std.text.show(inline.header("Content-Type"))}")?
+                holds(inline.header("Content-Disposition") == .Some("inline"), "inline: ${std.text.show(inline.header("Content-Disposition"))}")?
+
+                let o = Overrides { disposition: .Some(.Attachment { filename: .Some("Zoë's notes, 1/2 🎉.md") }) }
+                let saved = browse(http.ClientRequest.get(Objects.get_url(key, o, 60)?))?
+                let want = "attachment; filename*=UTF-8''Zo%C3%AB%27s%20notes%2C%201%2F2%20%F0%9F%8E%89.md"
+                holds(saved.status == 200 && saved.header("Content-Disposition") == .Some(want), "attachment: ${said(saved)} ${std.text.show(saved.header("Content-Disposition"))}")?
+
+                // A URL is good for its key and its overrides only, and for as long as it says.
+                let other = Objects.get_url(key, Overrides {}, 60)?.replace("a%2Bb", "a%2Bc")
+                let elsewhere = browse(http.ClientRequest.get(other))?
+                holds(refused(elsewhere, 403, "SignatureDoesNotMatch"), "another key: ${said(elsewhere)}")?
+                let swapped = Objects.get_url(key, Overrides { content_type: .Some("text/html") }, 60)?.replace("text%2Fhtml", "text%2Fxml")
+                let retyped = browse(http.ClientRequest.get(swapped))?
+                holds(refused(retyped, 403, "SignatureDoesNotMatch"), "another type: ${said(retyped)}")?
+                let old = b.get_url(key, Overrides {}, 1, std.time.add(std.sys.Clock.wall(), std.time.seconds(-120)) catch { _ => fail Error.Strange("a time") }) catch { _ => fail Error.Strange("no URL") }
+                let late = browse(http.ClientRequest.get(old))?
+                holds(refused(late, 403, "AccessDenied"), "an expired URL: ${said(late)}")?
+            }
+        } }
+        std.test.assert_msg(failed.is_none(), failed ?? "")
+    }
+}
+
+priv fn text(r: http.ClientResponse) -> str { std.text.from_utf8_lossy(r.body.view_of()).clone() }
+
+/// A title that AWS gives back as several encoded words.
+priv const LONG_TITLE: str = "Zoë's party 🎉, a title that goes on and on, with ümlauts here and there, past what one encoded word holds"
+
+@timeout(secs: 300)
+test "AWS: a form uploads what its policy allows, and nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited, http.Client.Reactor(client()) } {
+        if !live() { return }
+        let failed = in_live_bucket() { b => try {
+            let p = Policy {
+                key: .Is("media/a")
+                conditions: [
+                    Condition { field: .Meta { name: "title" }, value: .StartsWith("") }
+                    Condition { field: .Redirect, value: .Is("https://example.com/done") }
+                    Condition { field: .ContentType, value: .StartsWith("video/") }
+                ]
+                sizes: .Some(Sizes { least: 1, most: 10 })
+            }
+            let fields: Vec<(str, str)> = [("x-amz-meta-title", LONG_TITLE), ("Content-Type", "video/mp4")]
+            let abc = std.bytes.of_str("abc")
+            provide { Objects.Live(b.clone(), TIMEOUT) } {
+                let form = Objects.upload_form(p)?
+                let sent = post(form, fields.view_of(), abc.view_of())?
+                holds(sent.status == 303, "the form: ${said(sent)}")?
+                let back = "https://example.com/done?bucket=${b.name}&key=media%2Fa&etag="
+                holds((sent.header("Location") ?? "").starts_with(back), "the redirect: ${std.text.show(sent.header("Location"))}")?
+                let h = Objects.head("media/a")? ?? nothing()
+                holds(h.size == 3 && h.content_type == .Some("video/mp4"), "head: ${std.text.show(h)}")?
+                holds(h.meta_value("title") == .Some(LONG_TITLE), "the title: ${std.text.show(h.meta_value("title"))}")?
+
+                let big = post(form, fields.view_of(), std.bytes.of_str("0123456789a").view_of())?
+                holds(refused(big, 400, "EntityTooLarge"), "too large: ${said(big)}")?
+                let empty = post(form, fields.view_of(), [])?
+                holds(refused(empty, 400, "EntityTooSmall"), "empty: ${said(empty)}")?
+                let html = post(form, [("x-amz-meta-title", "x"), ("Content-Type", "text/html")], abc.view_of())?
+                holds(refused(html, 403, "AccessDenied") && text(html).contains("Policy Condition failed"), "starts-with: ${said(html)}")?
+                let untitled = post(form, [("Content-Type", "video/mp4")], abc.view_of())?
+                holds(refused(untitled, 403, "AccessDenied"), "no title: ${said(untitled)}")?
+                let elsewhere = Form { url: form.url.clone(), fields: [if k == "key" { ("key", "other") } else { (k.clone(), v.clone()) } for (k, v) in form.fields] }
+                let moved = post(elsewhere, fields.view_of(), abc.view_of())?
+                holds(refused(moved, 403, "AccessDenied") && text(moved).contains("Policy Condition failed"), "another key: ${said(moved)}")?
+                let extra: Vec<(str, str)> = fields.clone()
+                extra.push(("x-amz-meta-extra", "x"))
+                let more = post(form, extra.view_of(), abc.view_of())?
+                holds(refused(more, 403, "AccessDenied") && text(more).contains("Extra input fields: x-amz-meta-extra"), "an extra field: ${said(more)}")?
+            }
+            let hour_ago = std.time.add(std.sys.Clock.wall(), std.time.seconds(-3600)) catch { _ => fail Error.Strange("a time") }
+            let late = b.upload_form(Policy { expires: 60, ..p.clone() }, hour_ago) catch { _ => fail Error.Strange("no form") }
+            let expired = post(late, fields.view_of(), abc.view_of())?
+            holds(refused(expired, 403, "AccessDenied") && text(expired).contains("Policy expired"), "expired: ${said(expired)}")?
+            let forged = guessed(b).upload_form(p, std.sys.Clock.wall()) catch { _ => fail Error.Strange("no form") }
+            let wrong = post(forged, fields.view_of(), abc.view_of())?
+            holds(refused(wrong, 403, "SignatureDoesNotMatch"), "a guessed key: ${said(wrong)}")?
+        } }
+        std.test.assert_msg(failed.is_none(), failed ?? "")
+    }
+}
+
+/// `PUT`s `n` bytes of `byte` to a part's URL, as a browser does: three times when there's no answer, since a thousand in a
+/// row can meet a connection that doesn't come.
+priv fn put_part(url: str, byte: u8, n: u64) -> http.ClientResponse needs { http.Client } fails { Error } {
+    for _ in 0..2 {
+        let r = browse(http.ClientRequest.put(url).with_bytes_body(Vec.filled(n, byte))) catch {
+            Error.Unreachable { .. } => continue
+            e => fail e
+        }
+        return r
+    }
+    browse(http.ClientRequest.put(url).with_bytes_body(Vec.filled(n, byte)))?
+}
+
+@timeout(secs: 900)
+test "AWS: a file is made of parts sent to presigned URLs, listed a page at a time, finished or dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited, http.Client.Reactor(client()) } {
+        if !live() { return }
+        let failed = in_live_bucket() { b => try {
+            provide { Uploads.Live(b.clone(), TIMEOUT), Objects.Live(b.clone(), TIMEOUT) } {
+                let key = "show 1/ann+co.webm"
+                let up = Uploads.start(key, "video/webm")?
+                holds(Uploads.parts(up)?.is_empty(), "parts before any")?
+                let third = put_part(Uploads.part_url(up, 3, 60)?, 'c', 10)?
+                holds(third.status == 200, "part 3: ${said(third)}")?
+                let first = put_part(Uploads.part_url(up, 1, 60)?, 'a', MIN_PART)?
+                holds(first.status == 200, "part 1: ${said(first)}")?
+                // The URL is good for that part only.
+                let other = put_part(Uploads.part_url(up, 1, 60)?.replace("partNumber=1", "partNumber=2"), 'x', 10)?
+                holds(refused(other, 403, "SignatureDoesNotMatch"), "another part: ${said(other)}")?
+                let parts = finish_with_what_arrived(up)?
+                holds([p.number.to_u64() for p in parts] == [1, 3] && parts[0].size == MIN_PART && parts[1].size == 10, "the parts: ${std.text.show(parts)}")?
+                let file = browse(http.ClientRequest.get(Objects.get_url(key, Overrides {}, 60)?).with_max_response_bytes(2 * MIN_PART))?
+                holds(file.status == 200 && file.body.len() == MIN_PART + 10, "the file: ${said(file)} ${file.body.len()}")?
+                holds(file.body[0] == 'a' && file.body[MIN_PART - 1] == 'a' && file.body[MIN_PART] == 'c', "the file's bytes")?
+                holds((Objects.head(key)? ?? nothing()).content_type == .Some("video/webm"), "the file's type")?
+                let again = try { Uploads.parts(up)? }
+                holds(again == .Err(.Refused { status: 404, code: "NoSuchUpload" }), "a finished upload: ${std.text.show(again)}")?
+
+                // S3 refuses a part smaller than `MIN_PART` but for the last, and a tag it didn't give.
+                let small = Uploads.start("small.webm", "video/webm")?
+                let numbers: Vec<PartNumber> = [1, 2]
+                for number in numbers {
+                    let r = put_part(Uploads.part_url(small, number, 60)?, 's', 10)?
+                    holds(r.status == 200, "a small part: ${said(r)}")?
+                }
+                let had = Uploads.parts(small)?
+                let tiny = try { Uploads.finish(small, had.view_of())? }
+                holds(tiny == .Err(.Refused { status: 400, code: "EntityTooSmall" }), "small parts: ${std.text.show(tiny)}")?
+                let made_up = try { Uploads.finish(small, [Part { number: 2, etag: "\"0123\"", size: 10 }])? }
+                holds(made_up == .Err(.Refused { status: 400, code: "InvalidPart" }), "a made-up tag: ${std.text.show(made_up)}")?
+                Uploads.abort(small)?
+
+                // More parts than S3 lists at once.
+                let many = Uploads.start("many.webm", "video/webm")?
+                for n in 1..=1001 {
+                    let .Some(number) = PartNumber.check(n.to_u32()) else { fail Error.Strange("part number") }
+                    let r = put_part(Uploads.part_url(many, number, 60)?, 'm', 1)?
+                    holds(r.status == 200, "part ${n}: ${said(r)}")?
+                }
+                let listed = Uploads.parts(many)?
+                holds(listed.len() == 1001 && [p.number.to_u64() for p in listed] == [n for n in 1..=1001], "${listed.len()} parts listed")?
+                Uploads.abort(many)?
+                let gone = try { Uploads.parts(many)? }
+                holds(gone == .Err(.Refused { status: 404, code: "NoSuchUpload" }), "a dropped upload: ${std.text.show(gone)}")?
+                let nothing_came = Uploads.start("none.webm", "video/webm")?
+                let none = try { finish_with_what_arrived(nothing_came)? }
+                holds(none == .Err(.NoParts), "nothing came: ${std.text.show(none)}")?
+                // Left for `drop`, which aborts it.
+            }
+            provide { Uploads.Live(guessed(b), TIMEOUT) } {
+                let start = try { Uploads.start("k", "video/webm")? }
+                holds(start == .Err(.Refused { status: 403, code: "SignatureDoesNotMatch" }), "a guessed key: ${std.text.show(start)}")?
+            }
+        } }
+        std.test.assert_msg(failed.is_none(), failed ?? "")
+    }
+}
+
+/// The origin of a page that may use the bucket.
+priv const PAGE: str = "https://example.com"
+
+/// A preflight for `method` from `origin` to `url`.
+priv fn preflight(url: str, origin: str, method: str) -> http.ClientResponse needs { http.Client } fails { Error } {
+    browse(header(header(http.ClientRequest.new(.Options, url), "Origin", origin)?, "Access-Control-Request-Method", method)?)?
+}
+
+@timeout(secs: 300)
+test "AWS: a bucket is made again without harm, and its CORS rules let a page PUT from its origin" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited, http.Client.Reactor(client()) } {
+        if !live() { return }
+        let failed = in_live_bucket() { b => try {
+            b.create()?
+            b.put_cors([CorsRule { origins: [PAGE], methods: [.Put, .Get], max_age_s: .Some(60) }])?
+            let url = "https://${b.name}.s3.${b.location}.amazonaws.com/some/key"
+            let answer = preflight(url, PAGE, "PUT")?
+            holds(answer.status == 200 && answer.header("Access-Control-Allow-Origin") == .Some(PAGE), "a preflight: ${said(answer)} ${std.text.show(answer.header("Access-Control-Allow-Origin"))}")?
+            holds((answer.header("Access-Control-Allow-Methods") ?? "").contains("PUT"), "methods: ${std.text.show(answer.header("Access-Control-Allow-Methods"))}")?
+            holds(answer.header("Access-Control-Max-Age") == .Some("60"), "max age: ${std.text.show(answer.header("Access-Control-Max-Age"))}")?
+            let stranger = preflight(url, "https://evil.example", "PUT")?
+            holds(refused(stranger, 403, "AccessForbidden") && stranger.header("Access-Control-Allow-Origin").is_none(), "another origin: ${said(stranger)}")?
+            let delete = preflight(url, PAGE, "DELETE")?
+            holds(refused(delete, 403, "AccessForbidden"), "another method: ${said(delete)}")?
+            provide { Objects.Live(b.clone(), TIMEOUT) } {
+                let put = browse(header(http.ClientRequest.put(Objects.put_url("some/key", 60)?), "Origin", PAGE)?.with_bytes_body(std.bytes.of_str("hi")))?
+                holds(put.status == 200 && put.header("Access-Control-Allow-Origin") == .Some(PAGE), "a page's put: ${said(put)}")?
+                holds(put.header("Access-Control-Expose-Headers") == .Some("ETag"), "exposed: ${std.text.show(put.header("Access-Control-Expose-Headers"))}")?
+            }
+            // A bucket that someone else has.
+            let taken = Bucket { name: "examplebucket", ..b.clone() }
+            let mine = try { taken.create()? }
+            if mine.is_ok() { taken.drop()? }
+            holds(mine == .Err(.Refused { status: 409, code: "BucketAlreadyExists" }), "someone else's bucket: ${std.text.show(mine)}")?
+        } }
+        std.test.assert_msg(failed.is_none(), failed ?? "")
+    }
+}
+
+@timeout(secs: 300)
+test "AWS: a bucket in the path works as one in the host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited, http.Client.Reactor(client()) } {
+        if !live() { return }
+        let failed = in_live_bucket() { host_style => try {
+            let b = Bucket { in_path: true, ..host_style.clone() }
+            provide { Objects.Live(b.clone(), TIMEOUT), Uploads.Live(b.clone(), TIMEOUT) } {
+                holds(Objects.origin()? == "https://s3.${b.location}.amazonaws.com", "origin")?
+                Objects.put("a b/é.txt", std.bytes.of_str("hello").view_of(), "text/plain", [("title", "Zoë")])?
+                let h = Objects.head("a b/é.txt")? ?? nothing()
+                holds(h.size == 5 && h.meta_value("title") == .Some("Zoë"), "head: ${std.text.show(h)}")?
+                holds(Objects.read("a b/é.txt", 1, 3)? == std.bytes.of_str("ell"), "a range")?
+                let o = Overrides { disposition: .Some(.Attachment { filename: .Some("Zoë.txt") }) }
+                let got = browse(http.ClientRequest.get(Objects.get_url("a b/é.txt", o, 60)?))?
+                holds(got.status == 200 && got.body == std.bytes.of_str("hello") && got.header("Content-Disposition") == .Some("attachment; filename*=UTF-8''Zo%C3%AB.txt"), "get: ${said(got)}")?
+                let put = browse(http.ClientRequest.put(Objects.put_url("put.txt", 60)?).with_bytes_body(std.bytes.of_str("put")))?
+                holds(put.status == 200, "put: ${said(put)}")?
+                let form = Objects.upload_form(Policy { key: .Is("form.txt") })?
+                let sent = post(form, [], std.bytes.of_str("form").view_of())?
+                holds(sent.status == 204, "the form: ${said(sent)}")?
+                let up = Uploads.start("parts.bin", "application/octet-stream")?
+                let part = put_part(Uploads.part_url(up, 1, 60)?, 'p', 3)?
+                holds(part.status == 200, "a part: ${said(part)}")?
+                holds(finish_with_what_arrived(up)?.len() == 1, "finished")?
+                Objects.delete("a b/é.txt")?
+                holds(Objects.head("a b/é.txt")?.is_none(), "deleted")?
+            }
+            // What's put in the path is in the host.
+            provide { Objects.Live(host_style.clone(), TIMEOUT) } {
+                let sizes: Vec<(str, u64)> = [("put.txt", 3), ("form.txt", 4), ("parts.bin", 3)]
+                for (k, n) in sizes {
+                    holds((Objects.head(k)? ?? nothing()).size == n, "${k} in the host")?
+                }
+            }
+        } }
+        std.test.assert_msg(failed.is_none(), failed ?? "")
+    }
+}
