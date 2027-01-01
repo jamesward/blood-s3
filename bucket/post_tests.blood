@@ -1,0 +1,99 @@
+namespace bucket
+
+/// The bucket and keys of AWS's example of a browser's upload ("Example: Browser-Based Upload using HTTP POST (Using AWS
+/// Signature Version 4)", Amazon S3 API Reference).
+priv fn post_example() -> Bucket {
+    Bucket {
+        endpoint: "https://s3.amazonaws.com", location: "us-east-1", name: "sigv4examplebucket"
+        credentials: s3.sigv4.Credentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE", secret_access_key: std.Redacted.new("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+        }
+    }
+}
+
+/// 29 December 2015, midnight.
+priv const POST_TIME: std.time.Timestamp = std.time.Timestamp { ns: 1_451_347_200_000_000_000 }
+
+/// The example's policy, as its page gives it in base64.
+priv const POST_POLICY: str = "eyAiZXhwaXJhdGlvbiI6ICIyMDE1LTEyLTMwVDEyOjAwOjAwLjAwMFoiLA0KICAiY29uZGl0aW9ucyI6IFsNCiAgICB7ImJ1Y2tldCI6ICJzaWd2NGV4YW1wbGVidWNrZXQifSwNCiAgICBbInN0YXJ0cy13aXRoIiwgIiRrZXkiLCAidXNlci91c2VyMS8iXSwNCiAgICB7ImFjbCI6ICJwdWJsaWMtcmVhZCJ9LA0KICAgIHsic3VjY2Vzc19hY3Rpb25fcmVkaXJlY3QiOiAiaHR0cDovL3NpZ3Y0ZXhhbXBsZWJ1Y2tldC5zMy5hbWF6b25hd3MuY29tL3N1Y2Nlc3NmdWxfdXBsb2FkLmh0bWwifSwNCiAgICBbInN0YXJ0cy13aXRoIiwgIiRDb250ZW50LVR5cGUiLCAiaW1hZ2UvIl0sDQogICAgeyJ4LWFtei1tZXRhLXV1aWQiOiAiMTQzNjUxMjM2NTEyNzQifSwNCiAgICB7IngtYW16LXNlcnZlci1zaWRlLWVuY3J5cHRpb24iOiAiQUVTMjU2In0sDQogICAgWyJzdGFydHMtd2l0aCIsICIkeC1hbXotbWV0YS10YWciLCAiIl0sDQoNCiAgICB7IngtYW16LWNyZWRlbnRpYWwiOiAiQUtJQUlPU0ZPRE5ON0VYQU1QTEUvMjAxNTEyMjkvdXMtZWFzdC0xL3MzL2F3czRfcmVxdWVzdCJ9LA0KICAgIHsieC1hbXotYWxnb3JpdGhtIjogIkFXUzQtSE1BQy1TSEEyNTYifSwNCiAgICB7IngtYW16LWRhdGUiOiAiMjAxNTEyMjlUMDAwMDAwWiIgfQ0KICBdDQp9"
+
+/// The example's policy, as `upload_form` writes it.
+priv fn example_policy() -> Policy {
+    Policy {
+        key: .StartsWith("user/user1/")
+        conditions: [
+            Condition { field: .Acl, value: .Is("public-read") }
+            Condition { field: .Redirect, value: .Is("http://sigv4examplebucket.s3.amazonaws.com/successful_upload.html") }
+            Condition { field: .ContentType, value: .StartsWith("image/") }
+            Condition { field: .Meta { name: "uuid" }, value: .Is("14365123651274") }
+            Condition { field: .ServerSideEncryption, value: .Is("AES256") }
+            Condition { field: .Meta { name: "tag" }, value: .StartsWith("") }
+        ]
+        expires: 129_600
+    }
+}
+
+priv fn field_of(f: Form, name: str) -> str {
+    for (k, v) in f.fields { if k == name { return v.clone() } }
+    ""
+}
+
+priv fn policy_text(f: Form) -> str fails { std.Malformed } {
+    std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(field_of(f, "policy")).view_of(), .Standard)?.view_of()).clone()
+}
+
+test "a policy's signature is the one in AWS's example" {
+    let b = post_example()
+    let signature = provide { crypto.Unaudited } { sign_policy(b.credentials, b.location, "20151229", POST_POLICY)? }
+    assert signature == "8afdbf4008c03f22c2cd3cdb72e4afbb1f6a588f3255ac628749a66d7f09699e"
+}
+
+test "the example's conditions make the example's policy, and the form is signed with it" {
+    let form = provide { crypto.Unaudited } { post_example().upload_form(example_policy(), POST_TIME)? }
+    assert form.url == "https://sigv4examplebucket.s3.amazonaws.com/"
+    // The example's policy without its spaces and line breaks.
+    let example = "{\"expiration\":\"2015-12-30T12:00:00.000Z\",\"conditions\":[{\"bucket\":\"sigv4examplebucket\"},[\"starts-with\",\"$$key\",\"user/user1/\"],{\"acl\":\"public-read\"},{\"success_action_redirect\":\"http://sigv4examplebucket.s3.amazonaws.com/successful_upload.html\"},[\"starts-with\",\"$$Content-Type\",\"image/\"],{\"x-amz-meta-uuid\":\"14365123651274\"},{\"x-amz-server-side-encryption\":\"AES256\"},[\"starts-with\",\"$$x-amz-meta-tag\",\"\"],{\"x-amz-credential\":\"AKIAIOSFODNN7EXAMPLE/20151229/us-east-1/s3/aws4_request\"},{\"x-amz-algorithm\":\"AWS4-HMAC-SHA256\"},{\"x-amz-date\":\"20151229T000000Z\"}]}"
+    assert policy_text(form)? == example
+    let b = post_example()
+    assert field_of(form, "x-amz-signature") == provide { crypto.Unaudited } { sign_policy(b.credentials, b.location, "20151229", field_of(form, "policy"))? }
+    // The fields the policy holds to a value are in the form; the ones it lets start with anything are the page's to add.
+    assert [k.clone() for (k, _) in form.fields] == [
+        "acl", "success_action_redirect", "x-amz-meta-uuid", "x-amz-server-side-encryption",
+        "x-amz-algorithm", "x-amz-credential", "x-amz-date", "policy", "x-amz-signature",
+    ]
+    assert field_of(form, "x-amz-credential") == "AKIAIOSFODNN7EXAMPLE/20151229/us-east-1/s3/aws4_request"
+    assert field_of(form, "x-amz-date") == "20151229T000000Z"
+}
+
+test "a form names its key, its sizes and a role's token, and goes to the bucket's path on an emulator" {
+    let b = Bucket {
+        endpoint: "http://127.0.0.1:4566", in_path: true
+        credentials: s3.sigv4.Credentials { session_token: .Some(std.Redacted.new("tok")), ..post_example().credentials }
+        ..post_example()
+    }
+    let p = Policy { key: .Is("media/abc"), sizes: .Some(Sizes { least: 1, most: 500 }) }
+    let form = provide { crypto.Unaudited } { b.upload_form(p, POST_TIME)? }
+    assert form.url == "http://127.0.0.1:4566/sigv4examplebucket"
+    assert form.fields[0] == ("key", "media/abc") && field_of(form, "x-amz-security-token") == "tok"
+    let text = policy_text(form)?
+    assert text.contains("{\"key\":\"media/abc\"},[\"content-length-range\",1,500],")
+    assert text.contains("\"expiration\":\"2015-12-29T00:15:00.000Z\"") && text.ends_with(",{\"x-amz-security-token\":\"tok\"}]}")
+}
+
+/// What `upload_form` fails with for `b`: `None` when it signs.
+priv fn form_refusal(b: Bucket) -> Option<s3.sigv4.Error.Kind> {
+    let _ = provide { crypto.Unaudited } { b.upload_form(Policy { key: .Is("k") }, POST_TIME)? } catch {
+        s3.sigv4.Error { kind, .. } => return .Some(kind)
+        BadEndpoint { .. } => return .None
+    }
+    .None
+}
+
+test "a form isn't signed with keys that s3.sigv4 wouldn't sign with" {
+    let c = post_example().credentials
+    assert form_refusal(Bucket { credentials: s3.sigv4.Credentials { access_key_id: "", ..c.clone() }, ..post_example() }) == .Some(.InvalidCredentials)
+    assert form_refusal(Bucket { credentials: s3.sigv4.Credentials { access_key_id: "a/b", ..c.clone() }, ..post_example() }) == .Some(.InvalidCredentials)
+    assert form_refusal(Bucket { credentials: s3.sigv4.Credentials { secret_access_key: std.Redacted.new(""), ..c.clone() }, ..post_example() }) == .Some(.InvalidCredentials)
+    assert form_refusal(Bucket { location: "", ..post_example() }) == .Some(.InvalidScope)
+    assert form_refusal(post_example()) == .None
+}

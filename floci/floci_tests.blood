@@ -1,0 +1,148 @@
+/// `bucket`'s `Live` layers, its forms and its set-up against Floci, which checks signatures. Each test returns early without
+/// Docker, and fails instead when `TESTCONTAINERS_REQUIRED=1`.
+namespace bucket.floci
+
+priv fn open() -> http.ClientReactorConfig {
+    http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..http.ClientReactorConfig.default() }
+}
+
+priv fn forged(b: bucket.Bucket) -> bucket.Bucket {
+    bucket.Bucket { credentials: s3.sigv4.Credentials { access_key_id: "test", secret_access_key: std.Redacted.new("guess") }, ..b.clone() }
+}
+
+priv fn text(r: http.ClientResponse) -> str { std.text.from_utf8_lossy(r.body.view_of()).clone() }
+
+@timeout(secs: 300)
+test "objects are put, read in ranges, described, got from URLs and deleted, all signed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testcontainers.Engine.Live, http.DnsLookup, tls.Disabled, crypto.Unaudited, http.Client.Reactor(open()) } {
+        if !testcontainers.should_run()? { return }
+        with_bucket("media", []) { b =>
+            provide { bucket.Objects.Live(b.clone(), bucket.TIMEOUT) } {
+                assert bucket.Objects.head("show 1/a+b é.txt")?.is_none()
+                bucket.Objects.put("show 1/a+b é.txt", std.bytes.of_str("hello, world").view_of(), "text/plain")?
+                let h = bucket.Objects.head("show 1/a+b é.txt")? ?? bucket.Head { size: 0, content_type: .None, meta: [] }
+                assert h.size == 12 && h.content_type == .Some("text/plain")
+                assert bucket.Objects.read("show 1/a+b é.txt", 7, 100)? == std.bytes.of_str("world")
+                assert bucket.Objects.read("show 1/a+b é.txt", 0, 5)? == std.bytes.of_str("hello")
+                assert bucket.Objects.read("show 1/a+b é.txt", 12, 5)?.is_empty()
+                assert try { bucket.Objects.read("nothing", 0, 5)? } == .Err(.Refused { status: 404, code: "NoSuchKey" })
+
+                let o = bucket.Overrides { content_type: .Some("text/markdown"), disposition: .Some(.Attachment { filename: .Some("Zoë.md") }) }
+                let got = http.Client.execute(http.ClientRequest.get(bucket.Objects.get_url("show 1/a+b é.txt", o, 60)?))?
+                assert got.status == 200 && got.body == std.bytes.of_str("hello, world")
+                assert got.header("Content-Type") == .Some("text/markdown")
+                assert got.header("Content-Disposition") == .Some("attachment; filename*=UTF-8''Zo%C3%AB.md")
+                // The URL is good for that key only.
+                let other = bucket.Objects.get_url("show 1/a+b é.txt", bucket.Overrides {}, 60)?.replace("a%2Bb", "a%2Bc")
+                assert http.Client.execute(http.ClientRequest.get(other))?.status == 403
+
+                let put = http.Client.execute(http.ClientRequest.put(bucket.Objects.put_url("put.bin", 60)?).with_bytes_body([1, 2, 3]))?
+                assert put.status == 200 && bucket.Objects.read("put.bin", 0, 10)? == [1, 2, 3]
+
+                bucket.Objects.delete("show 1/a+b é.txt")?
+                bucket.Objects.delete("show 1/a+b é.txt")?
+                assert bucket.Objects.head("show 1/a+b é.txt")?.is_none()
+                assert bucket.Objects.origin()? == b.endpoint
+            }
+            provide { bucket.Objects.Live(forged(b), bucket.TIMEOUT) } {
+                assert try { bucket.Objects.put("k", [], "text/plain")? } == .Err(.Refused { status: 403, code: "SignatureDoesNotMatch" })
+                assert try { bucket.Objects.head("put.bin")? } == .Err(.Refused { status: 403, code: "" })
+            }
+        }?
+    }
+}
+
+@timeout(secs: 300)
+test "Floci holds a form to its policy: the signature, the conditions, the sizes and the expiry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testcontainers.Engine.Live, http.DnsLookup, tls.Disabled, crypto.Unaudited, http.Client.Reactor(open()) } {
+        if !testcontainers.should_run()? { return }
+        with_bucket("media", []) { b =>
+            let p = bucket.Policy {
+                key: .Is("media/a")
+                conditions: [
+                    bucket.Condition { field: .Meta { name: "title" }, value: .StartsWith("") }
+                    bucket.Condition { field: .Redirect, value: .Is("http://localhost/done") }
+                    bucket.Condition { field: .ContentType, value: .StartsWith("video/") }
+                ]
+                sizes: .Some(bucket.Sizes { least: 1, most: 10 })
+            }
+            // ASCII: Floci gives metadata back as Latin-1, where AWS writes encoded words (RFC 2047), which `objects_tests.blood`
+            // reads.
+            let fields: Vec<(str, str)> = [("x-amz-meta-title", "Jump!"), ("Content-Type", "video/mp4")]
+            provide { bucket.Objects.Live(b.clone(), bucket.TIMEOUT) } {
+                let form = bucket.Objects.upload_form(p)?
+                let sent = submit(form, fields.view_of(), std.bytes.of_str("abc").view_of())?
+                assert sent.status == 303 && (sent.header("Location") ?? "").starts_with("http://localhost/done?bucket=media&key=media%2Fa&etag=")
+                let h = bucket.Objects.head("media/a")? ?? bucket.Head { size: 0, content_type: .None, meta: [] }
+                assert h.size == 3 && h.content_type == .Some("video/mp4") && h.meta_value("title") == .Some("Jump!")
+
+                let big = submit(form, fields.view_of(), std.bytes.of_str("0123456789a").view_of())?
+                assert big.status == 400 && text(big).contains("<Code>EntityTooLarge</Code>")
+                let html = submit(form, [("x-amz-meta-title", "x"), ("Content-Type", "text/html")], std.bytes.of_str("abc").view_of())?
+                assert html.status == 403 && text(html).contains("<Code>AccessDenied</Code>")
+                let elsewhere = bucket.Form { url: form.url.clone(), fields: [if k == "key" { ("key", "other") } else { (k.clone(), v.clone()) } for (k, v) in form.fields] }
+                assert submit(elsewhere, fields.view_of(), std.bytes.of_str("abc").view_of())?.status == 403
+            }
+            let late = b.upload_form(p, std.time.Timestamp { ns: 1_000_000_000_000_000_000 }) catch { _ => fail bucket.Error.Strange("no form") }
+            let expired = submit(late, fields.view_of(), std.bytes.of_str("abc").view_of())?
+            assert expired.status == 403 && text(expired).contains("Policy expired")
+            let guessed = forged(b).upload_form(p, std.sys.Clock.wall()) catch { _ => fail bucket.Error.Strange("no form") }
+            let refused = submit(guessed, fields.view_of(), std.bytes.of_str("abc").view_of())?
+            assert refused.status == 403 && text(refused).contains("<Code>SignatureDoesNotMatch</Code>")
+        }?
+    }
+}
+
+priv fn put(url: str, byte: u8, n: u64) -> u16 needs { http.Client } fails { http.ClientError } {
+    http.Client.execute(http.ClientRequest.put(url).with_bytes_body(Vec.filled(n, byte)))?.status
+}
+
+@timeout(secs: 300)
+test "a file is made of parts sent to presigned URLs, in any order, also when one never comes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testcontainers.Engine.Live, http.DnsLookup, tls.Disabled, crypto.Unaudited, http.Client.Reactor(open()) } {
+        if !testcontainers.should_run()? { return }
+        with_bucket("tapes", []) { b =>
+            provide { bucket.Uploads.Live(b.clone(), bucket.TIMEOUT), bucket.Objects.Live(b.clone(), bucket.TIMEOUT) } {
+                let up = bucket.Uploads.start("show 1/ann+co.webm", "video/webm")?
+                assert bucket.Uploads.parts(up)?.is_empty()
+                assert put(bucket.Uploads.part_url(up, 3, 60)?, 'c', 10)? == 200
+                assert put(bucket.Uploads.part_url(up, 1, 60)?, 'a', bucket.MIN_PART)? == 200
+                // The URL is good for that part only.
+                assert put(bucket.Uploads.part_url(up, 1, 60)?.replace("partNumber=1", "partNumber=2"), 'x', 10)? == 403
+                let parts = bucket.finish_with_what_arrived(up)?
+                assert [p.number.to_u64() for p in parts] == [1, 3]
+                let o = bucket.Overrides { disposition: .Some(.Attachment { filename: .Some("Show 1 - Zoë.webm") }) }
+                let file = http.Client.execute(http.ClientRequest.get(bucket.Objects.get_url("show 1/ann+co.webm", o, 60)?))?
+                assert file.body.len() == bucket.MIN_PART + 10
+                assert file.body[0] == 'a' && file.body[bucket.MIN_PART] == 'c'
+                assert (bucket.Objects.head("show 1/ann+co.webm")? ?? bucket.Head { size: 0, content_type: .None, meta: [] }).content_type == .Some("video/webm")
+
+                let gone = bucket.Uploads.start("show 1/bo.webm", "video/webm")?
+                assert try { bucket.finish_with_what_arrived(gone)? } == .Err(.NoParts)
+                bucket.Uploads.abort(gone)?
+                assert try { bucket.Uploads.parts(gone)? } is .Err(.Refused { .. })
+            }
+            provide { bucket.Uploads.Live(forged(b), bucket.TIMEOUT) } {
+                assert try { bucket.Uploads.start("k", "video/webm")? } == .Err(.Refused { status: 403, code: "SignatureDoesNotMatch" })
+            }
+        }?
+    }
+}
+
+@timeout(secs: 300)
+test "a bucket is made again without harm, and its CORS rules let a page PUT from its origin" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testcontainers.Engine.Live, http.DnsLookup, tls.Disabled, crypto.Unaudited, http.Client.Reactor(open()) } {
+        if !testcontainers.should_run()? { return }
+        let rules: Vec<bucket.CorsRule> = [bucket.CorsRule { origins: ["http://localhost:8080"], methods: [.Put, .Get] }]
+        with_bucket("site", rules.view_of()) { b =>
+            b.create()?
+            let url = "${b.endpoint}/site/some/key"
+            let preflight = http.ClientRequest.new(.Options, url).with_header("Origin", "http://localhost:8080")?.with_header("Access-Control-Request-Method", "PUT")?
+            let answer = http.Client.execute(preflight)?
+            assert answer.status == 200 && answer.header("Access-Control-Allow-Origin") == .Some("http://localhost:8080")
+            assert (answer.header("Access-Control-Allow-Methods") ?? "").contains("PUT")
+            let stranger = http.ClientRequest.new(.Options, url).with_header("Origin", "http://evil.example")?.with_header("Access-Control-Request-Method", "PUT")?
+            assert http.Client.execute(stranger)?.header("Access-Control-Allow-Origin").is_none()
+        }?
+    }
+}

@@ -1,0 +1,44 @@
+/// A bucket in Floci, an AWS emulator, from Testcontainers. Floci checks signatures as AWS does when it's asked to, and it is.
+namespace bucket.floci
+
+/// The image, pinned: Floci stands in for S3, which has no version to track.
+pub const IMAGE: str = "floci/floci:2.8.0"
+
+/// Floci, checking signatures, on its port 4566.
+pub fn spec() -> testcontainers.Spec {
+    testcontainers.Spec { image: IMAGE, env: ["FLOCI_AUTH_VALIDATE_SIGNATURES=true"], ports: [4566], wait: .Log { text: "Listening on:" } }
+}
+
+/// The bucket `name` in the Floci of `c`, with Floci's keys (`test`). Its HTTP client must allow `http` and this machine's
+/// addresses (`allow_http` and `allow_private_ips`).
+pub fn bucket_in(c: testcontainers.Container, name: str) -> bucket.Bucket fails { testcontainers.Error } {
+    bucket.Bucket {
+        endpoint: "http://${c.host()}:${c.host_port(4566)?}", location: "us-east-1", name: name.clone(), in_path: true
+        credentials: s3.sigv4.Credentials { access_key_id: "test", secret_access_key: std.Redacted.new("test") }
+    }
+}
+
+/// Runs `body` with the bucket `name`, made in a new Floci with these CORS rules, and stops Floci after it.
+pub fn with_bucket(name: str, cors: [bucket.CorsRule], body: bucket.Bucket -> () fails E)
+needs { testcontainers.Engine, std.sys.Clock, std.sys.Net, std.sys.Process, http.Client, crypto.Crypto }
+fails { testcontainers.Error, bucket.Error, E } {
+    testcontainers.with_container(spec()) { c =>
+        let b = bucket_in(c, name)?
+        b.create()?
+        if !cors.is_empty() { b.put_cors(cors)? }
+        body(b)?
+    }?
+}
+
+/// Sends `form` with `fields` added and `file`, as a browser's `multipart/form-data` POST does.
+pub fn submit(form: bucket.Form, fields: [(str, str)], file: [u8]) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let boundary = "----blood-s3-boundary"
+    let body = std.bytes.Bytes.new()
+    for (name, value) in form.fields { body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${name}\"\r\n\r\n${value}\r\n") }
+    for (name, value) in fields { body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${name}\"\r\n\r\n${value}\r\n") }
+    body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"file\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    body.push_bytes(file)
+    body.push_str("\r\n--${boundary}--\r\n")
+    let req = http.ClientRequest.post(form.url).with_header("Content-Type", "multipart/form-data; boundary=${boundary}")?
+    http.Client.execute(req.with_bytes_body(std.bytes.Bytes.into_vec(move body)))?
+}

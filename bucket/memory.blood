@@ -1,0 +1,238 @@
+/// Buckets that stay in memory, for the tests of programs that use this package: no Docker, no network. A control service plays
+/// the browsers that hold the URLs and forms.
+namespace bucket
+
+priv struct Stored { key: str, bytes: Vec<u8>, content_type: Option<str>, meta: Vec<(str, str)> }
+
+priv struct MemoryObjects { stored: Vec<Stored>, policies: Vec<Policy> }
+
+/// What a test does to `Objects.Memory` in the place of a browser.
+pub shareable service ObjectsCtrl {
+    /// Sends `form` with `fields` added (the page's and the user's) and the file, as a browser does, and gives the status S3 would
+    /// answer: 303 with a redirect, the asked-for status or 204 otherwise, 400 for a file of a size the policy refuses, 403 for
+    /// fields it doesn't allow.
+    fn submit(form: Form, fields: [(str, str)], file: [u8]) -> u16
+    /// `PUT`s `bytes` to a URL that `put_url` gave, as a browser does: 200, or 403 for another URL.
+    fn upload(url: str, bytes: [u8], content_type: str) -> u16
+    /// What a browser gets from a URL that `get_url` gave: `None` when there's no such object.
+    fn fetch(url: str) -> Option<Vec<u8>>
+}
+
+pub layer Objects.Memory: Objects, ObjectsCtrl {
+    let kept: std.sync.Shared<std.sync.Mutex<MemoryObjects>> = std.sync.Shared.new_mutex(MemoryObjects { stored: [], policies: [] })
+
+    fn submit(form: Form, fields: [(str, str)], file: [u8]) -> u16 {
+        let all: Vec<(str, str)> = form.fields.clone()
+        for f in fields { all.push(f.clone()) }
+        let .Some(id) = field(all.view_of(), "policy") else { return 403 }
+        std.sync.Shared.with_mutex(kept, { mut m =>
+            let n = std.num.parse_u64(id) ?? std.u64.MAX
+            let .Some(p) = m.policies.get_cloned(n) else { return 403 }
+            let .Some(key) = field(all.view_of(), "key") else { return 400 }
+            if !matches(key, p.key) { return 403 }
+            for c in p.conditions {
+                let .Some(v) = field(all.view_of(), c.field.form_name()) else { return 403 }
+                if !matches(v, c.value) { return 403 }
+            }
+            for (name, _) in all {
+                if !allowed(name, p) { return 403 }
+            }
+            if p.sizes is .Some(s) && (file.len() < s.least || file.len() > s.most) { return 400 }
+            let meta: Vec<(str, str)> = []
+            for (name, value) in all {
+                let lower = std.text.ascii_lower_str(name)
+                if lower.starts_with(META) { meta.push((lower[META.len()..lower.len()].clone(), value.clone())) }
+            }
+            keep(mut m.stored, Stored { key: key.clone(), bytes: file.to_vec(), content_type: field(all.view_of(), "Content-Type"), meta })
+            if field(all.view_of(), "success_action_redirect") is .Some(_) { return 303 }
+            let status = std.num.parse_u64(field(all.view_of(), "success_action_status") ?? "") ?? 204
+            if status == 200 || status == 201 { status.to_u16() } else { 204 }
+        })
+    }
+
+    fn upload(url: str, bytes: [u8], content_type: str) -> u16 {
+        let .Some(key) = key_of(url, "memory:put/") else { return 403 }
+        std.sync.Shared.with_mutex(kept, { mut m =>
+            keep(mut m.stored, Stored { key, bytes: bytes.to_vec(), content_type: .Some(content_type.clone()), meta: [] })
+        })
+        200
+    }
+
+    fn fetch(url: str) -> Option<Vec<u8>> {
+        let .Some(key) = key_of(url, "memory:get/") else { return .None }
+        std.sync.Shared.with_mutex(kept, { mut m =>
+            for s in m.stored { if s.key == key { return .Some(s.bytes.clone()) } }
+            .None
+        })
+    }
+
+    fn head(key: str) -> Option<Head> fails { Error } {
+        std.sync.Shared.with_mutex(kept, { mut m =>
+            for s in m.stored { if s.key == key { return .Some(Head { size: s.bytes.len(), content_type: s.content_type.clone(), meta: s.meta.clone() }) } }
+            .None
+        })
+    }
+
+    fn read(key: str, from: u64, most: u64) -> Vec<u8> fails { Error } {
+        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex(kept, { mut m =>
+            for s in m.stored {
+                if s.key != key { continue }
+                if from >= s.bytes.len() { return .Some([]) }
+                let end = if most > s.bytes.len() - from { s.bytes.len() } else { from + most }
+                return .Some(s.bytes.slice(from, end))
+            }
+            .None
+        })
+        found ?? fail .Refused { status: 404, code: "NoSuchKey" }
+    }
+
+    fn put(key: str, bytes: [u8], content_type: str) fails { Error } {
+        std.sync.Shared.with_mutex(kept, { mut m =>
+            keep(mut m.stored, Stored { key: key.clone(), bytes: bytes.to_vec(), content_type: .Some(content_type.clone()), meta: [] })
+        })
+    }
+
+    fn delete(key: str) fails { Error } {
+        std.sync.Shared.with_mutex(kept, { mut m =>
+            m.stored = [s.clone() for s in m.stored if s.key != key]
+        })
+    }
+
+    fn get_url(key: str, _response: Overrides, _expires: Expiry) -> str fails { Error } { "memory:get/${encoded(key)}" }
+
+    fn put_url(key: str, _expires: Expiry) -> str fails { Error } { "memory:put/${encoded(key)}" }
+
+    fn upload_form(policy: Policy) -> Form fails { Error } {
+        let id = std.sync.Shared.with_mutex(kept, { mut m =>
+            m.policies.push(policy.clone())
+            m.policies.len() - 1
+        })
+        let fields: Vec<(str, str)> = []
+        if policy.key is .Is(k) { fields.push(("key", k.clone())) }
+        for c in policy.conditions { if c.value is .Is(v) { fields.push((c.field.form_name(), v.clone())) } }
+        fields.push(("policy", "${id}"))
+        Form { url: "memory:post", fields }
+    }
+
+    fn origin() -> str fails { Error } { "memory:" }
+}
+
+/// Puts `s` in the place of what has its key.
+priv fn keep(mut stored: Vec<Stored>, move s: Stored) {
+    let rest = [k.clone() for k in stored if k.key != s.key]
+    rest.push(move s)
+    stored = move rest
+}
+
+priv fn field(fields: [(str, str)], name: str) -> Option<str> {
+    for (k, v) in fields { if std.text.eq_ignore_ascii_case(k, name) { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn matches(value: str, m: Match) -> bool {
+    match m {
+        .Is(v) => value == v
+        .StartsWith(prefix) => value.starts_with(prefix)
+    }
+}
+
+/// Whether a form may send `name`: S3 refuses a field that the policy doesn't name.
+priv fn allowed(name: str, p: Policy) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "key" || lower == "policy" || lower == "file" || lower.starts_with("x-ignore-") { return true }
+    for c in p.conditions { if std.text.eq_ignore_ascii_case(c.field.form_name(), name) { return true } }
+    false
+}
+
+priv fn encoded(key: str) -> str { std.enc.percent_encode(std.bytes.of_str(key), .Component) }
+
+priv fn key_of(url: str, start: str) -> Option<str> {
+    if !url.starts_with(start) { return .None }
+    let bytes: Option<Vec<u8>> = try std.enc.percent_decode_bytes(std.bytes.of_str(url[start.len()..url.len()]).view_of())
+    let .Some(b) = bytes else { return .None }
+    try std.text.from_utf8(b)
+}
+
+priv struct Kept { upload: Upload, parts: Vec<Part>, open: bool }
+
+/// What a test does to `Uploads.Memory` in the place of those who hold its URLs.
+pub shareable service UploadsCtrl {
+    /// Takes a part of `size` bytes at a URL that `part_url` gave, as S3 would. `false` when there's no such upload.
+    fn put(url: str, size: u64) -> bool
+    /// The sizes of the parts of the file at `key`, or `None` when it wasn't finished.
+    fn file(key: str) -> Option<Vec<u64>>
+}
+
+pub layer Uploads.Memory: Uploads, UploadsCtrl {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<Kept>>> = std.sync.Shared.new_mutex<Vec<Kept>>([])
+
+    fn put(url: str, size: u64) -> bool {
+        std.sync.Shared.with_mutex(kept, { mut all =>
+            for k in 0..all.len() {
+                let start = "memory:${all[k].upload.id}/"
+                if !all[k].open || !url.starts_with(start) { continue }
+                let parsed: Option<u64> = try std.num.parse_u64(url[start.len()..url.len()])
+                let .Some(number) = parsed else { return false }
+                let .Some(n) = PartNumber.check(std.num.min(number, 10_001).to_u32()) else { return false }
+                let parts = [p.clone() for p in all[k].parts if p.number.to_u64() < number]
+                parts.push(Part { number: n, etag: "\"${number}-${size}\"", size })
+                for p in all[k].parts { if p.number.to_u64() > number { parts.push(p.clone()) } }
+                all[k].parts = move parts
+                return true
+            }
+            false
+        })
+    }
+
+    fn file(key: str) -> Option<Vec<u64>> {
+        std.sync.Shared.with_mutex(kept, { mut all =>
+            for k in all { if k.upload.key == key && !k.open { return .Some([p.size for p in k.parts]) } }
+            .None
+        })
+    }
+
+    fn start(key: str, _content_type: str) -> Upload fails { Error } {
+        std.sync.Shared.with_mutex(kept, { mut all =>
+            let upload = Upload { key: key.clone(), id: "${all.len()}" }
+            all.push(Kept { upload: upload.clone(), parts: [], open: true })
+            upload
+        })
+    }
+
+    fn part_url(upload: Upload, number: PartNumber, _expires: Expiry) -> str fails { Error } { "memory:${upload.id}/${number.to_u64()}" }
+
+    fn parts(upload: Upload) -> Vec<Part> fails { Error } {
+        let found: Option<Vec<Part>> = std.sync.Shared.with_mutex(kept, { mut all =>
+            for k in all { if k.open && k.upload == upload { return .Some(k.parts.clone()) } }
+            .None
+        })
+        found ?? fail gone()
+    }
+
+    fn finish(upload: Upload, parts: [Part]) fails { Error } {
+        let found = std.sync.Shared.with_mutex(kept, { mut all =>
+            for k in 0..all.len() {
+                if !all[k].open || all[k].upload != upload { continue }
+                all[k].parts = parts.to_vec()
+                all[k].open = false
+                return true
+            }
+            false
+        })
+        if !found { fail gone() }
+    }
+
+    fn abort(upload: Upload) fails { Error } {
+        let found = std.sync.Shared.with_mutex(kept, { mut all =>
+            for k in 0..all.len() {
+                if !all[k].open || all[k].upload != upload { continue }
+                all[k] = Kept { upload: Upload { key: "", id: "dropped" }, parts: [], open: false }
+                return true
+            }
+            false
+        })
+        if !found { fail gone() }
+    }
+}
+
+priv fn gone() -> Error { .Refused { status: 404, code: "NoSuchUpload" } }

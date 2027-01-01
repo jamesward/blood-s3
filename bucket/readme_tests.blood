@@ -1,0 +1,69 @@
+/// The README's examples, as tests.
+namespace readme
+
+/// The README's upload page: a form for one video, with a title the user types.
+pub fn readme.video_form(id: str) -> bucket.Form needs { bucket.Objects } fails { bucket.Error } {
+    bucket.Objects.upload_form(bucket.Policy {
+        key: .Is("media/${id}"),
+        conditions: [
+            bucket.Condition { field: .Redirect, value: .Is("https://example.com/uploaded?id=${id}") },
+            bucket.Condition { field: .Meta { name: "title" }, value: .StartsWith("") },
+        ],
+        sizes: .Some(bucket.Sizes { least: 1, most: 100 * 1024 * 1024 }),
+    })?
+}
+
+/// The README's page after the upload: the video's title and where it plays.
+pub fn readme.uploaded(id: str) -> Option<(str, str)> needs { bucket.Objects } fails { bucket.Error } {
+    let .Some(head) = bucket.Objects.head("media/${id}")? else { return .None }
+    let title = head.meta_value("title") ?? "My video"
+    let play = bucket.Objects.get_url("media/${id}", bucket.Overrides { content_type: .Some("video/mp4") }, 3600)?
+    .Some((title, play))
+}
+
+/// The README's recording, in parts that a browser PUTs.
+pub fn readme.record(key: str) -> (bucket.Upload, str) needs { bucket.Uploads } fails { bucket.Error } {
+    let upload = bucket.Uploads.start(key, "video/webm")?
+    let first = bucket.Uploads.part_url(upload, 1, 3600)?
+    (upload, first)
+}
+
+/// The README's `main`.
+pub fn readme.serve(move settings: Option<bucket.Bucket>) -> str needs { crypto.Crypto, http.Client, std.sys.Clock } fails { bucket.Error } {
+    if settings is .Some(b) {
+        provide { bucket.Objects.Live(b.clone(), bucket.TIMEOUT) } { readme.pages()? }
+    } else {
+        provide { bucket.Objects.None } { readme.pages()? }
+    }
+}
+
+/// What the README's pages do first: the origin for their Content-Security-Policy.
+priv fn readme.pages() -> str needs { bucket.Objects } fails { bucket.Error } { bucket.Objects.origin()? }
+
+test "readme: a browser's upload, and what the page knows after it" {
+    provide { bucket.Objects.Memory } {
+        let form = readme.video_form("v1")?
+        assert bucket.ObjectsCtrl.submit(form, [("x-amz-meta-title", "Jump!")], std.bytes.of_str("a video").view_of()) == 303
+        assert readme.uploaded("v1")? == .Some(("Jump!", "memory:get/media%2Fv1"))
+        assert readme.uploaded("v2")?.is_none()
+    }
+}
+
+test "readme: a recording in parts" {
+    provide { bucket.Uploads.Memory } {
+        let (upload, first) = readme.record("show 1/ann.webm")?
+        assert bucket.UploadsCtrl.put(first, 12)
+        assert bucket.finish_with_what_arrived(upload)?.len() == 1
+        assert bucket.UploadsCtrl.file("show 1/ann.webm") == .Some([12])
+    }
+}
+
+test "readme: the bucket from the environment, or none" {
+    let env = std.sys.EnvMap.from([("S3_BUCKET", "media"), ("AWS_REGION", "eu-west-1"), ("AWS_ACCESS_KEY_ID", "AK"), ("AWS_SECRET_ACCESS_KEY", "sk")])?
+    provide { std.sys.Env.Fixed(env), std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited } {
+        assert readme.serve(bucket.from_env())? == "https://media.s3.eu-west-1.amazonaws.com"
+    }
+    provide { std.sys.Env.Empty, std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited } {
+        assert readme.serve(bucket.from_env())? == ""
+    }
+}

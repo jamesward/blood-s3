@@ -1,0 +1,145 @@
+namespace bucket
+
+priv fn reply(status: u16, body: str) -> http.StubReply { .Ok { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) } }
+
+priv fn stub_bucket() -> Bucket { Bucket { endpoint: "http://127.0.0.1:4566", in_path: true, ..docs_bucket() } }
+
+test "S3's errors are told apart, also one that comes with a 200" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited, Uploads.Live(stub_bucket(), TIMEOUT) } {
+        let u = Upload { key: "k", id: "u" }
+        http.ClientStubCtrl.set_default_reply(.Some(reply(404, "<Error><Code>NoSuchUpload</Code></Error>")))
+        assert try { Uploads.parts(u)? } == .Err(.Refused { status: 404, code: "NoSuchUpload" })
+        http.ClientStubCtrl.set_default_reply(.Some(reply(200, "<Error><Code>InternalError</Code></Error>")))
+        assert try { Uploads.finish(u, [Part { number: 1, etag: "x", size: 1 }])? } == .Err(.Refused { status: 200, code: "InternalError" })
+        http.ClientStubCtrl.set_default_reply(.Some(.Err { kind: .Connect { detail: "refused" } }))
+        assert try { Uploads.start("k", "video/webm")? } is .Err(.Unreachable { .. })
+        http.ClientStubCtrl.set_default_reply(.Some(reply(200, "<InitiateMultipartUploadResult><UploadId>abc</UploadId></InitiateMultipartUploadResult>")))
+        assert Uploads.start("k", "video/webm")? == Upload { key: "k", id: "abc" }
+        http.ClientStubCtrl.set_default_reply(.Some(reply(200, "<nope")))
+        assert try { Uploads.start("k", "video/webm")? } is .Err(.Strange { .. })
+    }
+}
+
+test "a head gives the size, the type and the metadata, and nothing when there's nothing" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited, Objects.Live(stub_bucket(), TIMEOUT) } {
+        let h = http.ClientHeaders.new()
+        h.set("Content-Length", "12")?
+        h.set("Content-Type", "video/mp4")?
+        h.set("X-Amz-Meta-Title", "=?UTF-8?B?RGFuY2UgcGFydHkg8J+OiQ==?=")?
+        h.set("x-amz-meta-by", "sam")?
+        h.set("ETag", "\"x\"")?
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, headers: h, body: [] }))
+        let head = Objects.head("media/a")? ?? Head { size: 0, content_type: .None, meta: [] }
+        assert head.size == 12 && head.content_type == .Some("video/mp4")
+        assert head.meta == [("title", "Dance party 🎉"), ("by", "sam")] && head.meta_value("Title") == .Some("Dance party 🎉")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == .Head && sent[0].url.starts_with("http://127.0.0.1:4566/examplebucket/media/a?X-Amz-Algorithm=")
+        assert sent[0].timeout == TIMEOUT
+        http.ClientStubCtrl.set_default_reply(.Some(reply(404, "")))
+        assert Objects.head("media/a")?.is_none()
+        http.ClientStubCtrl.set_default_reply(.Some(reply(403, "")))
+        assert try { Objects.head("media/a")? } == .Err(.Refused { status: 403, code: "" })
+    }
+}
+
+test "a range is read, nothing past the end, and no more than asked" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited, Objects.Live(stub_bucket(), TIMEOUT) } {
+        http.ClientStubCtrl.set_default_reply(.Some(reply(206, "abcdef")))
+        assert Objects.read("k", 10, 4)? == std.bytes.of_str("abcd")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("Range") == .Some("bytes=10-13")
+        http.ClientStubCtrl.set_default_reply(.Some(reply(416, "<Error><Code>InvalidRange</Code></Error>")))
+        assert Objects.read("k", 100, 4)?.is_empty()
+        assert Objects.read("k", 0, 0)?.is_empty()
+        let _ = Objects.read("k", std.u64.MAX, 5)?
+        assert http.ClientStubCtrl.requests()[2].headers.get("Range") == .Some("bytes=18446744073709551615-18446744073709551615")
+        http.ClientStubCtrl.set_default_reply(.Some(reply(404, "<Error><Code>NoSuchKey</Code></Error>")))
+        assert try { Objects.read("k", 0, 4)? } == .Err(.Refused { status: 404, code: "NoSuchKey" })
+    }
+}
+
+test "a put sends its type, and deleting what isn't there is done" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited, Objects.Live(stub_bucket(), TIMEOUT) } {
+        http.ClientStubCtrl.set_default_reply(.Some(reply(200, "")))
+        Objects.put("posters/a.jpg", std.bytes.of_str("jpeg").view_of(), "image/jpeg")?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == .Put && sent[0].headers.get("Content-Type") == .Some("image/jpeg")
+        http.ClientStubCtrl.set_default_reply(.Some(reply(404, "<Error><Code>NoSuchKey</Code></Error>")))
+        Objects.delete("gone")?
+        http.ClientStubCtrl.set_default_reply(.Some(reply(403, "<Error><Code>AccessDenied</Code></Error>")))
+        assert try { Objects.delete("k")? } == .Err(.Refused { status: 403, code: "AccessDenied" })
+        assert try { Objects.put("k", [], "text/plain")? } == .Err(.Refused { status: 403, code: "AccessDenied" })
+    }
+}
+
+test "what can't be signed is a signing error that keeps s3.sigv4's" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited, Objects.Live(stub_bucket(), TIMEOUT) } {
+        assert try { Objects.head("a?b")? } is .Err(.Signing(e)) && e.kind == .InvalidUrl
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited, Objects.Live(Bucket { endpoint: "s3.amazonaws.com", ..docs_bucket() }, TIMEOUT) } {
+        assert try { Objects.origin()? } is .Err(.Signing(e)) && e.kind == .InvalidUrl
+        assert try { Objects.get_url("k", Overrides {}, 60)? } is .Err(.Signing(e)) && e.kind == .InvalidUrl
+    }
+}
+
+test "the server's URLs and forms come from the bucket, signed now" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited, Objects.Live(docs_bucket(), TIMEOUT) } {
+        let epoch = std.time.Timestamp { ns: 0 }
+        let o = Overrides { content_type: .Some("video/mp4"), disposition: .Some(.Inline { filename: .None }) }
+        assert Objects.get_url("k", o, 60)? == docs_bucket().get_url("k", o, 60, epoch)?
+        assert Objects.put_url("k", 60)? == docs_bucket().put_url("k", 60, epoch)?
+        assert Objects.upload_form(Policy { key: .Is("k") })? == docs_bucket().upload_form(Policy { key: .Is("k") }, epoch)?
+        assert Objects.origin()? == "https://examplebucket.s3.amazonaws.com"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "without a bucket, nothing is there and nothing can be put" {
+    provide { Objects.None, Uploads.None } {
+        assert Objects.head("k")?.is_none()
+        Objects.delete("k")?
+        assert Objects.origin()? == ""
+        assert try { Objects.put("k", [], "text/plain")? } == .Err(.NoBucket)
+        assert try { Objects.read("k", 0, 1)? } == .Err(.NoBucket)
+        assert try { Objects.upload_form(Policy { key: .Is("k") })? } == .Err(.NoBucket)
+        assert try { Uploads.start("k", "video/webm")? } == .Err(.NoBucket)
+    }
+}
+
+test "the parts to finish with are written as S3 reads them" {
+    let body = finish_body([Part { number: 1, etag: "\"a<b\"", size: 5 }, Part { number: 3, etag: "\"bb\"", size: 12 }])?
+    assert body.starts_with("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Part><PartNumber>1</PartNumber><ETag>")
+    assert body.ends_with("</ETag></Part></CompleteMultipartUpload>") && body.contains("a&lt;b") && body.contains("<PartNumber>3</PartNumber>")
+    assert texts(std.bytes.of_str(body), "ETag")? == ["\"a<b\"", "\"bb\""]
+}
+
+test "a listing is read" {
+    let xml_ = """
+        <?xml version="1.0"?><ListPartsResult><Key>k</Key><IsTruncated>false</IsTruncated>
+        <Part><PartNumber>1</PartNumber><ETag>&quot;aa&quot;</ETag><Size>5242880</Size></Part>
+        <Part><PartNumber>3</PartNumber><ETag><![CDATA["bb"]]></ETag><Size>12</Size></Part></ListPartsResult>
+        """
+    assert read_parts(std.bytes.of_str(xml_))? == [Part { number: 1, etag: "\"aa\"", size: 5_242_880 }, Part { number: 3, etag: "\"bb\"", size: 12 }]
+    assert try { read_parts(std.bytes.of_str("<a><PartNumber>0</PartNumber><ETag>x</ETag><Size>1</Size></a>"))? }.is_err()
+    assert try { read_parts(std.bytes.of_str("<a><PartNumber>1</PartNumber><Size>1</Size></a>"))? }.is_err()
+}
+
+test "CORS rules are written as S3 reads them" {
+    let body = cors_body([CorsRule { origins: ["http://localhost:8080"], methods: [.Put, .Get], max_age_s: .Some(600) }])?
+    assert body == "<CORSConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><CORSRule><AllowedOrigin>http://localhost:8080</AllowedOrigin><AllowedMethod>PUT</AllowedMethod><AllowedMethod>GET</AllowedMethod><AllowedHeader>*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>600</MaxAgeSeconds></CORSRule></CORSConfiguration>"
+}
+
+test "a bucket that's there already is made, and CORS goes with its digest" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited } {
+        http.ClientStubCtrl.set_default_reply(.Some(reply(409, "<Error><Code>BucketAlreadyOwnedByYou</Code></Error>")))
+        stub_bucket().create()?
+        http.ClientStubCtrl.set_default_reply(.Some(reply(403, "<Error><Code>AccessDenied</Code></Error>")))
+        assert try { stub_bucket().create()? } == .Err(.Refused { status: 403, code: "AccessDenied" })
+        http.ClientStubCtrl.set_default_reply(.Some(reply(200, "")))
+        stub_bucket().put_cors([CorsRule { origins: ["*"], methods: [.Get] }])?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url.starts_with("http://127.0.0.1:4566/examplebucket?") && sent[2].url.contains("&cors=&")
+        assert sent[2].headers.get("Content-MD5").is_some()
+    }
+}

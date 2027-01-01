@@ -1,0 +1,109 @@
+namespace bucket
+
+/// The example bucket and keys of AWS's documentation.
+priv fn docs_bucket() -> Bucket {
+    Bucket {
+        endpoint: "https://s3.amazonaws.com", location: "us-east-1", name: "examplebucket"
+        credentials: s3.sigv4.Credentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE", secret_access_key: std.Redacted.new("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+        }
+    }
+}
+
+/// 24 May 2013, midnight.
+priv const DOCS_TIME: std.time.Timestamp = std.time.Timestamp { ns: 1_369_353_600_000_000_000 }
+
+test "the signature is the one in AWS's documentation" {
+    // https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html
+    let url = provide { crypto.Unaudited } { docs_bucket().presign(.Get, "test.txt", [], 86_400, DOCS_TIME)? }
+    assert url == "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+}
+
+test "a part's URL is the one botocore makes" {
+    let b = Bucket { in_path: true, endpoint: "http://localhost:9090", ..docs_bucket() }
+    let url = provide { crypto.Unaudited } { b.presign(.Put, "show 1/ann+bo é.webm", [("uploadId", "a/b=c"), ("partNumber", "7")], 3600, DOCS_TIME)? }
+    assert url.starts_with("http://localhost:9090/examplebucket/show%201/ann%2Bbo%20%C3%A9.webm?")
+    assert url.ends_with("&X-Amz-Signature=3843443e8a4d37b26f2a4573c2d7fba48ecb18ccca0ea2e381484cfe35c947e1")
+}
+
+/// What `presign` fails with for `b` and `key`: `None` when it signs, or for a bad endpoint.
+priv fn refusal_of(b: Bucket, key: str) -> Option<s3.sigv4.Error.Kind> {
+    let _ = provide { crypto.Unaudited } { b.presign(.Get, key, [], 60, DOCS_TIME)? } catch {
+        s3.sigv4.Error { kind, .. } => return .Some(kind)
+        BadEndpoint { .. } => return .None
+    }
+    .None
+}
+
+/// Whether `presign` fails for `b`'s endpoint.
+priv fn bad_endpoint_of(b: Bucket) -> bool {
+    let _ = provide { crypto.Unaudited } { b.presign(.Get, "k", [], 60, DOCS_TIME)? } catch {
+        s3.sigv4.Error { .. } => return false
+        BadEndpoint { endpoint } => return endpoint == b.endpoint
+    }
+    false
+}
+
+test "an endpoint must be a scheme and a host" {
+    for endpoint in ["s3.amazonaws.com", "https://", "https://host/path", "ftp://host", "https://me@host"] {
+        let b = Bucket { endpoint: endpoint.clone(), ..docs_bucket() }
+        assert bad_endpoint_of(b)
+        assert try { b.origin()? } == .Err(BadEndpoint { endpoint: endpoint.clone() })
+    }
+    assert !bad_endpoint_of(docs_bucket())
+}
+
+test "what s3.sigv4 can't sign comes back as its error" {
+    for key in ["a?b", "a#b", "a\nb"] { assert refusal_of(docs_bucket(), key) == .Some(.InvalidUrl) }
+    let nobody = Bucket { credentials: s3.sigv4.Credentials { access_key_id: "", secret_access_key: std.Redacted.new("x") }, ..docs_bucket() }
+    assert refusal_of(nobody, "k") == .Some(.InvalidCredentials)
+    assert refusal_of(Bucket { location: "", ..docs_bucket() }, "k") == .Some(.InvalidScope)
+    assert refusal_of(docs_bucket(), "k") == .None
+}
+
+test "the bucket is in the host, or in the path" {
+    let b = docs_bucket()
+    assert b.origin()? == "https://examplebucket.s3.amazonaws.com"
+    assert b.path("a/b") == "/a/b" && b.path("") == "/"
+    let p = Bucket { endpoint: "http://127.0.0.1:4566", in_path: true, ..docs_bucket() }
+    assert p.origin()? == "http://127.0.0.1:4566"
+    assert p.path("a/b") == "/examplebucket/a/b" && p.path("") == "/examplebucket"
+}
+
+test "a URL to get can say how it's answered" {
+    let b = docs_bucket()
+    let url = provide { crypto.Unaudited } {
+        b.get_url("v.webm", Overrides { content_type: .Some("video/webm"), disposition: .Some(.Attachment { filename: .Some("Show 1 - Zoë.webm") }) }, 60, DOCS_TIME)?
+    }
+    assert url.contains("&response-content-disposition=attachment%3B%20filename%2A%3DUTF-8%27%27Show%25201%2520-%2520Zo%25C3%25AB.webm&response-content-type=video%2Fwebm&")
+    let inline = provide { crypto.Unaudited } { b.get_url("v.webm", Overrides { disposition: .Some(.Inline { filename: .None }) }, 60, DOCS_TIME)? }
+    assert inline.contains("&response-content-disposition=inline&")
+    let plain = provide { crypto.Unaudited } { b.get_url("v.webm", Overrides {}, 60, DOCS_TIME)? }
+    assert !plain.contains("response-")
+    let put = provide { crypto.Unaudited } { b.put_url("v.webm", 60, DOCS_TIME)? }
+    assert put == provide { crypto.Unaudited } { b.presign(.Put, "v.webm", [], 60, DOCS_TIME)? }
+}
+
+test "a role's session token is signed into the URL" {
+    let b = Bucket { credentials: s3.sigv4.Credentials { session_token: .Some(std.Redacted.new("tok/en")), ..docs_bucket().credentials }, ..docs_bucket() }
+    let url = provide { crypto.Unaudited } { b.presign(.Get, "k", [], 60, DOCS_TIME)? }
+    assert url.contains("&X-Amz-Security-Token=tok%2Fen&")
+}
+
+test "the environment names the bucket, or there's none" {
+    assert provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("AWS_REGION", "eu-west-1")])?) } { from_env() }.is_none()
+    let aws = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("S3_BUCKET", "media"), ("AWS_REGION", "eu-west-1"), ("AWS_ACCESS_KEY_ID", "AK"), ("AWS_SECRET_ACCESS_KEY", "sk")])?) } { from_env() }
+    assert aws is .Some(b) && b.endpoint == "https://s3.eu-west-1.amazonaws.com" && b.location == "eu-west-1" && b.name == "media" && !b.in_path
+        && b.credentials.access_key_id == "AK" && b.credentials.secret_access_key.eq_str("sk") && b.credentials.session_token.is_none()
+    let local = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("S3_BUCKET", "media"), ("S3_ENDPOINT", "http://127.0.0.1:4566/"), ("AWS_SESSION_TOKEN", "t")])?) } { from_env() }
+    assert local is .Some(b) && b.endpoint == "http://127.0.0.1:4566" && b.location == "us-east-1" && b.in_path
+        && b.credentials.session_token is .Some(t) && t.eq_str("t")
+}
+
+test "metadata that S3 encodes comes back as it was typed" {
+    assert header_text("Dance party") == "Dance party"
+    assert header_text("=?UTF-8?B?RGFuY2UgcGFydHkg8J+OiQ==?=") == "Dance party 🎉"
+    assert header_text("=?utf-8?Q?Caf=C3=A9_time?=") == "Café time"
+    assert header_text("=?UTF-8?B?not base64!?=") == "=?UTF-8?B?not base64!?="
+    assert header_text("=?UTF-8?Q?100=ZZ?=") == "100=ZZ"
+}

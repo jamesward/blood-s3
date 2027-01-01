@@ -1,0 +1,50 @@
+/// Setting a bucket up, as an emulator needs in development and tests: a real bucket is its owner's to make.
+namespace bucket
+
+/// What browsers from `origins` may do with the bucket's URLs (a CORS rule). A form's POST doesn't need one; a `PUT` to a
+/// presigned URL and a page's `fetch` do.
+@derive(Eq, Show)
+pub struct CorsRule {
+    pub origins: Vec<str>
+    pub methods: Vec<http.Method>
+    /// The request headers they may send.
+    pub headers: Vec<str> = ["*"]
+    /// The response headers their pages may read.
+    pub expose: Vec<str> = ["ETag"]
+    /// How long a browser may keep the answer to its preflight.
+    pub max_age_s: Option<u32> = .None
+}
+
+/// Makes the bucket. One that's there already is made.
+pub fn Bucket.create(b: Bucket) needs { http.Client, std.sys.Clock, crypto.Crypto } fails { Error } {
+    let r = exchange(http.ClientRequest.put(signed(b, .Put, "", [], OWN)?), TIMEOUT)?
+    if !r.is_ok() && r.status != 409 { fail refusal(r) }
+}
+
+/// Replaces the bucket's CORS rules.
+pub fn Bucket.put_cors(b: Bucket, rules: [CorsRule]) needs { http.Client, std.sys.Clock, crypto.Crypto } fails { Error } {
+    let body = cors_body(rules)?
+    let md5 = std.enc.base64_str(std.crypto.md5(std.bytes.of_str(body).view_of()), .Standard)
+    let req = with_header(http.ClientRequest.put(signed(b, .Put, "", [("cors", "")], OWN)?), "Content-MD5", md5)?
+    let _ = send(req.with_text_body(body), TIMEOUT)?
+}
+
+/// The body of PutBucketCors.
+priv fn cors_body(rules: [CorsRule]) -> str fails { Error } {
+    let w = xml.Writer.new()
+    try {
+        w.begin_element("CORSConfiguration")?
+        w.attr("xmlns", S3_XMLNS)?
+        for r in rules {
+            w.begin_element("CORSRule")?
+            for o in r.origins { w.text_element("AllowedOrigin", o)? }
+            for m in r.methods { w.text_element("AllowedMethod", http.method_name(m))? }
+            for h in r.headers { w.text_element("AllowedHeader", h)? }
+            for h in r.expose { w.text_element("ExposeHeader", h)? }
+            if r.max_age_s is .Some(s) { w.text_element("MaxAgeSeconds", "${s}")? }
+            w.end_element()?
+        }
+        w.end_element()?
+        w.finish()?
+    } catch { _ => fail .Strange("the CORS rules as XML") }
+}

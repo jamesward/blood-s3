@@ -1,0 +1,143 @@
+/// A bucket's address and keys, and the URLs that let someone else make one request to it for a while (AWS Signature
+/// Version 4 in the query, signed by `s3.sigv4`).
+namespace bucket
+
+/// A bucket and the keys to it.
+pub struct Bucket {
+    /// Where S3 answers, without a path: `https://s3.us-east-1.amazonaws.com`, or a compatible server's.
+    pub endpoint: str
+    /// The AWS region (`region` is a keyword).
+    pub location: str
+    pub name: str
+    pub credentials: s3.sigv4.Credentials
+    /// The bucket in the path (`endpoint/bucket/key`) and not in the host (`bucket.endpoint/key`). AWS takes both; most other
+    /// servers want the path.
+    pub in_path: bool = false
+}
+
+/// The endpoint isn't `http://host[:port]` or `https://host[:port]`.
+@derive(Eq, Show)
+pub struct BadEndpoint { pub endpoint: str }
+
+/// How long a presigned URL or form is good for, in seconds: at most a week, as SigV4 allows.
+pub type Expiry = u32 where self >= 1 && self <= 604_800
+
+/// The bucket that the environment names, or `None` when `S3_BUCKET` isn't set.
+///
+/// - `AWS_REGION` is the region, `us-east-1` when it's not set.
+/// - `S3_ENDPOINT` is another server than AWS's, such as an emulator's. When it's set, the bucket is in the path.
+/// - `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` are the keys (the token only for a role's).
+pub fn from_env() -> Option<Bucket> needs { std.sys.Env } {
+    let .Some(name) = std.sys.Env.var("S3_BUCKET") else { return .None }
+    let location = std.sys.Env.var("AWS_REGION") ?? "us-east-1"
+    let other = std.sys.Env.var("S3_ENDPOINT")
+    let endpoint = if other is .Some(e) { e.clone() } else { "https://s3.${location}.amazonaws.com" }
+    let token = std.sys.Env.var("AWS_SESSION_TOKEN") ?? ""
+    .Some(Bucket {
+        endpoint: if endpoint.ends_with("/") { endpoint[0..endpoint.len() - 1].clone() } else { endpoint.clone() }
+        location
+        name
+        credentials: s3.sigv4.Credentials {
+            access_key_id: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? ""
+            secret_access_key: std.Redacted.new(std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "")
+            session_token: if token.is_empty() { .None } else { .Some(std.Redacted.new(token)) }
+        }
+        in_path: other.is_some()
+    })
+}
+
+/// The scheme and the host (with its port) of the endpoint.
+priv fn Bucket.address(b: Bucket) -> (str, str) fails { BadEndpoint } {
+    for scheme in ["https", "http"] {
+        let start = "${scheme}://"
+        if !b.endpoint.starts_with(start) { continue }
+        let rest = b.endpoint[start.len()..b.endpoint.len()].clone()
+        if rest.is_empty() || rest.contains("/") || rest.contains("?") || rest.contains("#") || rest.contains("@") { break }
+        return (scheme.clone(), move rest)
+    }
+    fail BadEndpoint { endpoint: b.endpoint.clone() }
+}
+
+/// The host that requests to the bucket go to: the endpoint's, or the bucket's under it.
+priv fn Bucket.host(b: Bucket) -> str fails { BadEndpoint } {
+    let (_, authority) = b.address()?
+    if b.in_path { authority } else { "${b.name}.${authority}" }
+}
+
+/// Where the bucket's URLs point, as a page's Content-Security-Policy names it: `https://bucket.s3.us-east-1.amazonaws.com`, or
+/// the endpoint when the bucket is in the path.
+pub fn Bucket.origin(b: Bucket) -> str fails { BadEndpoint } {
+    let (scheme, _) = b.address()?
+    "${scheme}://${b.host()?}"
+}
+
+/// The path of `key`, not encoded, as a request names it: `/key`, or `/bucket/key` when the bucket is in the path. `""` is the
+/// bucket itself.
+pub fn Bucket.path(b: Bucket, key: str) -> str {
+    if !b.in_path { "/${key}" } else if key.is_empty() { "/${b.name}" } else { "/${b.name}/${key}" }
+}
+
+/// A URL that allows `method` on `key` with these query parameters, from `now` for `expires` seconds. Whoever has it needs no
+/// key. An empty value is written as `name=`. `s3.sigv4` refuses a key with `?`, `#`, CR, LF or NUL, empty keys and a region
+/// it can't sign for.
+pub fn Bucket.presign(b: Bucket, method: http.Method, key: str, params: [(str, str)], expires: Expiry, now: std.time.Timestamp) -> str
+needs { crypto.Crypto }
+fails { BadEndpoint, s3.sigv4.Error } {
+    let (scheme, _) = b.address()?
+    let host = b.host()?
+    let input = s3.sigv4.SignInput {
+        method: http.method_name(method)
+        path: b.path(key)
+        query: std.slice.to_vec(params)
+        headers: [("host", host.clone())]
+        payload: .Unsigned
+        timestamp: now
+    }
+    let scope = s3.sigv4.Scope { region_name: b.location.clone() }
+    s3.sigv4.presign_url(b.credentials, scope, "${scheme}://${host}", input, std.time.seconds(expires.to_i64()))?
+}
+
+/// How a browser shows what a URL gets: in the page, or saved as a file. `filename` is the name it gets, any text.
+@derive(Eq, Show)
+pub enum Disposition {
+    Inline { filename: Option<str> }
+    Attachment { filename: Option<str> }
+}
+
+/// What S3 answers a presigned GET with instead of what was stored (`response-content-type`, `response-content-disposition`).
+@derive(Eq, Show)
+pub struct Overrides {
+    pub content_type: Option<str> = .None
+    pub disposition: Option<Disposition> = .None
+}
+
+/// The query parameters that ask for `o`.
+priv fn Overrides.params(o: Overrides) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if o.content_type is .Some(t) { out.push(("response-content-type", t.clone())) }
+    if o.disposition is .Some(d) { out.push(("response-content-disposition", disposition(d))) }
+    out
+}
+
+/// A `Content-Disposition` value, with the file's name as RFC 5987 writes any text: `attachment; filename*=UTF-8''Zo%C3%AB.webm`.
+priv fn disposition(d: Disposition) -> str {
+    let (kind, filename) = match d {
+        .Inline { filename } => ("inline", filename.clone())
+        .Attachment { filename } => ("attachment", filename.clone())
+    }
+    if filename is .Some(f) { "${kind}; filename*=UTF-8''${std.enc.percent_encode(std.bytes.of_str(f), .Component)}" } else { kind.clone() }
+}
+
+/// A URL that gets `key`, answered as `o` says.
+pub fn Bucket.get_url(b: Bucket, key: str, o: Overrides, expires: Expiry, now: std.time.Timestamp) -> str
+needs { crypto.Crypto }
+fails { BadEndpoint, s3.sigv4.Error } {
+    b.presign(.Get, key, o.params().view_of(), expires, now)?
+}
+
+/// A URL that puts a body at `key`. Its content type isn't signed: S3 keeps the one the request sends.
+pub fn Bucket.put_url(b: Bucket, key: str, expires: Expiry, now: std.time.Timestamp) -> str
+needs { crypto.Crypto }
+fails { BadEndpoint, s3.sigv4.Error } {
+    b.presign(.Put, key, [], expires, now)?
+}

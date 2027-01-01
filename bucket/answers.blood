@@ -1,0 +1,77 @@
+/// Reading S3's answers: the XML of its bodies, and its headers.
+namespace bucket
+
+/// The text of every element called `name`, in order.
+priv fn texts(body: [u8], name: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    walk(body) { at, text => if at == name { out.push(text.clone()) } }?
+    out
+}
+
+priv fn first_text(body: [u8], name: str) -> Option<str> fails { Error } { texts(body, name)?.get_cloned(0) }
+
+/// Calls `f` with each element that holds only text, and the text.
+priv fn walk(body: [u8], f: (str, str) -> ()) fails { Error } {
+    let s = xml.Scanner.new()
+    s.push(body)
+    s.finish()
+    let open = ""
+    let text = ""
+    loop {
+        let step = s.next() catch { _ => fail .Strange("not XML") }
+        match step {
+            .Token(t) => match t.kind {
+                .StartTag => { open = xml.decode(t.local(s.buffer())); text = "" }
+                .Text => text.push(xml.decode(t.content(s.buffer())))
+                .Cdata => text.push(std.text.from_utf8_lossy(t.content(s.buffer())))
+                .EndTag => { if !open.is_empty() { f(open, text) }; open = "" }
+                _ => {}
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+}
+
+/// A header's value as text: as it is, or decoded when it's an encoded word of RFC 2047 (`=?UTF-8?B?...?=` or `=?UTF-8?Q?...?=`),
+/// as S3 gives back metadata that isn't ASCII.
+priv fn header_text(raw: str) -> str {
+    let t = raw.trim()
+    let lower = std.text.ascii_lower_str(t)
+    if !lower.starts_with("=?utf-8?") || !t.ends_with("?=") || t.len() < 12 || t.byte(9) != '?' { return t.clone() }
+    let how = lower.byte(8)
+    let inner: str = t[10..t.len() - 2].clone()
+    if how == 'b' {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(inner).view_of(), .Standard) catch { std.Malformed { .. } => return t.clone() }
+        return std.text.from_utf8_lossy(bytes.view_of()).clone()
+    }
+    if how != 'q' { return t.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < inner.len() {
+        let c = inner.byte(i)
+        if c == '_' { out.push_byte(' ') }
+        else if c == '=' && i + 2 < inner.len() && std.enc.hex_nibble(inner.byte(i + 1)) is .Some(hi) && std.enc.hex_nibble(inner.byte(i + 2)) is .Some(lo) {
+            out.push_byte(hi * 16 + lo)
+            i += 2
+        }
+        else { out.push_byte(c) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of()).clone()
+}
+
+/// What S3 says of an object in the headers of its answer.
+priv fn head_of(r: http.ClientResponse) -> Head {
+    let meta: Vec<(str, str)> = []
+    for h in r.headers.entries() {
+        let name = std.text.ascii_lower_str(h.name)
+        if name.starts_with(META) { meta.push((name[META.len()..name.len()].clone(), header_text(std.text.from_utf8_lossy(h.value.view_of())))) }
+    }
+    Head {
+        size: (try std.num.parse_u64(r.header("Content-Length") ?? "")).ok() ?? 0
+        content_type: r.header("Content-Type")
+        meta
+    }
+}
+
+priv const META: str = "x-amz-meta-"

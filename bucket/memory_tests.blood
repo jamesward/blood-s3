@@ -1,0 +1,80 @@
+namespace bucket
+
+test "a file sent with a memory bucket's form is there, as the policy allows" {
+    provide { Objects.Memory } {
+        let p = Policy {
+            key: .Is("media/a")
+            conditions: [
+                Condition { field: .Redirect, value: .Is("https://kids.example/done") }
+                Condition { field: .Meta { name: "title" }, value: .StartsWith("") }
+                Condition { field: .ContentType, value: .StartsWith("video/") }
+            ]
+            sizes: .Some(Sizes { least: 1, most: 10 })
+        }
+        let form = Objects.upload_form(p)?
+        assert form.fields[0] == ("key", "media/a")
+        // What the policy doesn't allow isn't taken.
+        assert ObjectsCtrl.submit(form, [("x-amz-meta-title", "Jump"), ("Content-Type", "text/html")], std.bytes.of_str("abc").view_of()) == 403
+        assert ObjectsCtrl.submit(form, [("x-amz-meta-title", "Jump"), ("Content-Type", "video/mp4"), ("x-amz-meta-by", "sam")], std.bytes.of_str("abc").view_of()) == 403
+        assert ObjectsCtrl.submit(form, [("Content-Type", "video/mp4")], std.bytes.of_str("abc").view_of()) == 403
+        assert ObjectsCtrl.submit(form, [("x-amz-meta-title", "Jump"), ("Content-Type", "video/mp4")], std.bytes.of_str("0123456789a").view_of()) == 400
+        assert ObjectsCtrl.submit(form, [("x-amz-meta-title", "Jump"), ("Content-Type", "video/mp4")], []) == 400
+        assert Objects.head("media/a")?.is_none()
+        assert ObjectsCtrl.submit(form, [("x-amz-meta-title", "Jump"), ("Content-Type", "video/mp4")], std.bytes.of_str("abc").view_of()) == 303
+        let head = Objects.head("media/a")? ?? Head { size: 0, content_type: .None, meta: [] }
+        assert head.size == 3 && head.content_type == .Some("video/mp4") && head.meta_value("title") == .Some("Jump")
+        assert Objects.read("media/a", 1, 10)? == std.bytes.of_str("bc") && Objects.read("media/a", 5, 1)?.is_empty()
+        // A form that wasn't made here is refused.
+        assert ObjectsCtrl.submit(Form { url: form.url.clone(), fields: [("key", "media/a"), ("policy", "7")] }, [], []) == 403
+    }
+}
+
+test "a form with a key that starts with something takes a key the page chooses, and says 204 without a redirect" {
+    provide { Objects.Memory } {
+        let form = Objects.upload_form(Policy { key: .StartsWith("avatars/sam/") })?
+        assert ObjectsCtrl.submit(form, [("key", "avatars/alex/x")], std.bytes.of_str("x").view_of()) == 403
+        assert ObjectsCtrl.submit(form, [("key", "avatars/sam/x")], std.bytes.of_str("x").view_of()) == 204
+        assert Objects.head("avatars/sam/x")? is .Some(h) && h.size == 1
+        let asked = Objects.upload_form(Policy { key: .Is("k"), conditions: [Condition { field: .Status, value: .Is("201") }] })?
+        assert ObjectsCtrl.submit(asked, [], std.bytes.of_str("x").view_of()) == 201
+    }
+}
+
+test "a memory bucket's URLs put and get, and what's put, deleted or replaced is so" {
+    provide { Objects.Memory } {
+        let put = Objects.put_url("show 1/a+b.txt", 60)?
+        assert ObjectsCtrl.upload(put, std.bytes.of_str("hello").view_of(), "text/plain") == 200
+        assert ObjectsCtrl.upload("https://elsewhere/", [], "text/plain") == 403
+        let got = Objects.get_url("show 1/a+b.txt", Overrides {}, 60)?
+        assert ObjectsCtrl.fetch(got) == .Some(std.bytes.of_str("hello"))
+        assert Objects.head("show 1/a+b.txt")? is .Some(h) && h.content_type == .Some("text/plain")
+        Objects.put("show 1/a+b.txt", std.bytes.of_str("bye").view_of(), "text/markdown")?
+        assert ObjectsCtrl.fetch(got) == .Some(std.bytes.of_str("bye"))
+        Objects.delete("show 1/a+b.txt")?
+        Objects.delete("show 1/a+b.txt")?
+        assert ObjectsCtrl.fetch(got).is_none() && Objects.head("show 1/a+b.txt")?.is_none()
+        assert try { Objects.read("show 1/a+b.txt", 0, 1)? } == .Err(.Refused { status: 404, code: "NoSuchKey" })
+        assert Objects.origin()? == "memory:"
+    }
+}
+
+test "a memory upload is made of the parts that came, in any order, and then it's gone" {
+    provide { Uploads.Memory } {
+        let up = Uploads.start("show 1/ann.webm", "video/webm")?
+        assert Uploads.parts(up)?.is_empty()
+        assert UploadsCtrl.put(Uploads.part_url(up, 3, 60)?, 10)
+        assert UploadsCtrl.put(Uploads.part_url(up, 1, 60)?, MIN_PART)
+        assert !UploadsCtrl.put("memory:9/1", 10) && !UploadsCtrl.put("memory:${up.id}/0", 10)
+        assert UploadsCtrl.file("show 1/ann.webm").is_none()
+        let parts = finish_with_what_arrived(up)?
+        assert [p.number.to_u64() for p in parts] == [1, 3]
+        assert UploadsCtrl.file("show 1/ann.webm") == .Some([MIN_PART, 10])
+        assert try { Uploads.parts(up)? } == .Err(.Refused { status: 404, code: "NoSuchUpload" })
+
+        let gone = Uploads.start("show 1/bo.webm", "video/webm")?
+        assert try { finish_with_what_arrived(gone)? } == .Err(.NoParts)
+        Uploads.abort(gone)?
+        assert try { Uploads.abort(gone)? } == .Err(.Refused { status: 404, code: "NoSuchUpload" })
+        assert UploadsCtrl.file("show 1/bo.webm").is_none()
+    }
+}

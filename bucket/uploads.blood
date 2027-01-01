@@ -1,0 +1,124 @@
+/// Multipart uploads: one file, sent as numbered parts in any order, by anyone who has the parts' URLs.
+namespace bucket
+
+/// The least a part may hold, except the last. S3 refuses to finish an upload with a smaller one.
+pub const MIN_PART: u64 = 5 * 1024 * 1024
+/// The highest part number.
+pub const MAX_PARTS: u32 = 10_000
+
+pub type PartNumber = u32 where self >= 1 && self <= 10_000
+
+/// An upload that was started.
+@derive(Eq, Show)
+pub struct Upload { pub key: str, pub id: str }
+
+/// A part that S3 has.
+@derive(Eq, Show)
+pub struct Part { pub number: PartNumber, pub etag: str, pub size: u64 }
+
+pub shareable service Uploads {
+    /// Starts an upload for a file of this content type.
+    fn start(key: str, content_type: str) -> Upload fails { Error }
+    /// Where to `PUT` a part's bytes, for `expires` seconds. A part sent twice replaces the first.
+    fn part_url(upload: Upload, number: PartNumber, expires: Expiry) -> str fails { Error }
+    /// The parts that S3 has, by number.
+    fn parts(upload: Upload) -> Vec<Part> fails { Error }
+    /// Makes the file of `parts`, in the order of their numbers.
+    fn finish(upload: Upload, parts: [Part]) fails { Error }
+    /// Drops the upload and its parts, which cost money until then.
+    fn abort(upload: Upload) fails { Error }
+}
+
+/// Makes the file from whatever has arrived, which is how a recording survives a guest who never came back. A gap is left out: what
+/// comes after a lost part can't be played in place, but it's better kept than thrown away.
+pub fn finish_with_what_arrived(upload: Upload) -> Vec<Part> needs { Uploads } fails { Error } {
+    let have = Uploads.parts(upload)?
+    if have.is_empty() { fail .NoParts }
+    Uploads.finish(upload, have.view_of())?
+    have
+}
+
+/// No bucket: nothing can be uploaded.
+pub layer Uploads.None: Uploads {
+    fn start(_key: str, _content_type: str) -> Upload fails { Error } { fail .NoBucket }
+    fn part_url(_upload: Upload, _number: PartNumber, _expires: Expiry) -> str fails { Error } { fail .NoBucket }
+    fn parts(_upload: Upload) -> Vec<Part> fails { Error } { fail .NoBucket }
+    fn finish(_upload: Upload, _parts: [Part]) fails { Error } { fail .NoBucket }
+    fn abort(_upload: Upload) fails { Error } { fail .NoBucket }
+}
+
+/// Uploads in a real bucket, through whichever `http.Client` the caller provides. Every request goes to a URL presigned for a
+/// minute, so there's one way of signing, and may take `timeout` (`TIMEOUT`, unless the caller knows better).
+pub layer Uploads.Live(move bucket: Bucket, timeout: http.ClientTimeout): Uploads needs { http.Client, std.sys.Clock, crypto.Crypto } {
+    fn start(key: str, content_type: str) -> Upload fails { Error } {
+        let req = with_header(http.ClientRequest.post(signed(bucket, .Post, key, [("uploads", "")], OWN)?), "Content-Type", content_type)?
+        let body = send(move req, timeout)?
+        let .Some(id) = first_text(body.view_of(), "UploadId")? else { fail .Strange("no UploadId") }
+        Upload { key: key.clone(), id }
+    }
+
+    fn part_url(upload: Upload, number: PartNumber, expires: Expiry) -> str fails { Error } {
+        signed(bucket, .Put, upload.key, [("partNumber", "${number.to_u64()}"), ("uploadId", upload.id.clone())], expires)?
+    }
+
+    fn parts(upload: Upload) -> Vec<Part> fails { Error } {
+        let found: Vec<Part> = []
+        // S3 lists 1000 at a time. There can't be more than ten such pages.
+        for _ in 0..11 {
+            let after = if found.is_empty() { "0" } else { "${found[found.len() - 1].number.to_u64()}" }
+            let url = signed(bucket, .Get, upload.key, [("uploadId", upload.id.clone()), ("part-number-marker", after)], OWN)?
+            let body = send(http.ClientRequest.get(url), timeout)?
+            let page = read_parts(body.view_of())?
+            let more = first_text(body.view_of(), "IsTruncated")? == .Some("true")
+            if page.is_empty() { break }
+            found.append_move(move page)
+            if !more { break }
+        }
+        found
+    }
+
+    fn finish(upload: Upload, parts: [Part]) fails { Error } {
+        let req = http.ClientRequest.post(signed(bucket, .Post, upload.key, [("uploadId", upload.id.clone())], OWN)?)
+        let body = send(move req.with_text_body(finish_body(parts)?), timeout)?
+        // S3 can find out that it failed after it has said 200.
+        if first_text(body.view_of(), "Code")? is .Some(code) { fail .Refused { status: 200, code } }
+    }
+
+    fn abort(upload: Upload) fails { Error } {
+        let _ = send(http.ClientRequest.delete(signed(bucket, .Delete, upload.key, [("uploadId", upload.id.clone())], OWN)?), timeout)?
+    }
+}
+
+/// The parts in the answer to a listing.
+priv fn read_parts(body: [u8]) -> Vec<Part> fails { Error } {
+    let numbers = texts(body, "PartNumber")?
+    let etags = texts(body, "ETag")?
+    let sizes = texts(body, "Size")?
+    if numbers.len() != etags.len() || numbers.len() != sizes.len() { fail .Strange("a part without a number, tag or size") }
+    let out: Vec<Part> = []
+    for i in 0..numbers.len() {
+        let n = std.num.parse_u64(numbers[i]) ?? 0
+        let .Some(number) = PartNumber.check(std.num.min(n, 10_001).to_u32()) else { fail .Strange("part number ${numbers[i]}") }
+        out.push(Part { number, etag: etags[i].clone(), size: std.num.parse_u64(sizes[i]) ?? 0 })
+    }
+    out
+}
+
+/// The body of CompleteMultipartUpload.
+priv fn finish_body(parts: [Part]) -> str fails { Error } {
+    let w = xml.Writer.new()
+    try {
+        w.begin_element("CompleteMultipartUpload")?
+        w.attr("xmlns", S3_XMLNS)?
+        for p in parts {
+            w.begin_element("Part")?
+            w.text_element("PartNumber", "${p.number.to_u64()}")?
+            w.text_element("ETag", p.etag)?
+            w.end_element()?
+        }
+        w.end_element()?
+        w.finish()?
+    } catch { _ => fail .Strange("the parts as XML") }
+}
+
+priv const S3_XMLNS: str = "http://s3.amazonaws.com/doc/2006-03-01/"

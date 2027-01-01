@@ -1,0 +1,165 @@
+/// Objects: what a server reads, writes and deletes in a bucket, and the URLs and forms it gives to browsers.
+namespace bucket
+
+@derive(Eq, Show)
+pub enum Error {
+    /// S3 answered with this error (`<Code>` in its body, `""` when it has none, as for `HEAD`). `NoSuchUpload` is what it says of
+    /// an upload that was finished or dropped.
+    Refused { status: u16, code: str }
+    /// No answer.
+    Unreachable { why: str }
+    /// An answer that isn't what S3 sends.
+    Strange { what: str }
+    /// `s3.sigv4` couldn't sign the request: a bad endpoint, key, region or credentials.
+    Signing(s3.sigv4.Error)
+    /// No part of an upload has arrived, and S3 can't make an empty file this way.
+    NoParts
+    /// There's no bucket (`Objects.None`, `Uploads.None`).
+    NoBucket
+}
+
+/// What S3 says of an object.
+@derive(Eq, Show)
+pub struct Head {
+    pub size: u64
+    pub content_type: Option<str>
+    /// The object's `x-amz-meta-*`, by name without `x-amz-meta-` and in lower case, as they were sent: S3 gives back encoded
+    /// words (RFC 2047) for what isn't ASCII, and they're decoded.
+    pub meta: Vec<(str, str)>
+}
+
+/// The value of `x-amz-meta-<name>`.
+pub fn Head.meta_value(h: Head, name: str) -> Option<str> {
+    let wanted = std.text.ascii_lower_str(name)
+    for (k, v) in h.meta { if k == wanted { return .Some(v.clone()) } }
+    .None
+}
+
+/// How long the server's own requests may take: 5 s to connect, 15 s to the headers, 30 s in all.
+pub const TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, total_ms: 30_000, idle_ms: 15_000 }
+
+/// How long the URLs of the server's own requests are good for.
+priv const OWN: Expiry = 60
+
+pub shareable service Objects {
+    /// What S3 says of `key`, or `None` when it isn't there.
+    fn head(key: str) -> Option<Head> fails { Error }
+    /// The bytes of `key` from `from`, at most `most`: fewer at its end, none past it.
+    fn read(key: str, from: u64, most: u64) -> Vec<u8> fails { Error }
+    /// Puts `bytes` at `key`, to be served as `content_type`.
+    fn put(key: str, bytes: [u8], content_type: str) fails { Error }
+    /// Deletes `key`. One that isn't there is deleted already.
+    fn delete(key: str) fails { Error }
+    /// A URL that gets `key` for `expires` seconds, answered as `response` says.
+    fn get_url(key: str, response: Overrides, expires: Expiry) -> str fails { Error }
+    /// A URL that puts a body at `key` for `expires` seconds.
+    fn put_url(key: str, expires: Expiry) -> str fails { Error }
+    /// A form for a browser to upload what `policy` allows.
+    fn upload_form(policy: Policy) -> Form fails { Error }
+    /// Where the browser reaches the bucket, for a page's Content-Security-Policy.
+    fn origin() -> str fails { Error }
+}
+
+/// No bucket: nothing is there, deleting does nothing, and nothing can be put. `origin` is `""`.
+pub layer Objects.None: Objects {
+    fn head(_key: str) -> Option<Head> fails { Error } { .None }
+    fn read(_key: str, _from: u64, _most: u64) -> Vec<u8> fails { Error } { fail .NoBucket }
+    fn put(_key: str, _bytes: [u8], _content_type: str) fails { Error } { fail .NoBucket }
+    fn delete(_key: str) fails { Error } {}
+    fn get_url(_key: str, _response: Overrides, _expires: Expiry) -> str fails { Error } { fail .NoBucket }
+    fn put_url(_key: str, _expires: Expiry) -> str fails { Error } { fail .NoBucket }
+    fn upload_form(_policy: Policy) -> Form fails { Error } { fail .NoBucket }
+    fn origin() -> str fails { Error } { "" }
+}
+
+/// Objects in a real bucket, through whichever `http.Client` the caller provides. Every request goes to a URL presigned for a
+/// minute, so there's one way of signing, and may take `timeout` (`TIMEOUT`, unless the caller knows better).
+pub layer Objects.Live(move bucket: Bucket, timeout: http.ClientTimeout): Objects needs { http.Client, std.sys.Clock, crypto.Crypto } {
+    fn head(key: str) -> Option<Head> fails { Error } {
+        let r = exchange(http.ClientRequest.head(signed(bucket, .Head, key, [], OWN)?), timeout)?
+        if r.status == 404 { return .None }
+        if r.status != 200 { fail refusal(r) }
+        .Some(head_of(r))
+    }
+
+    fn read(key: str, from: u64, most: u64) -> Vec<u8> fails { Error } {
+        if most == 0 { return [] }
+        let last = if most - 1 > std.u64.MAX - from { std.u64.MAX } else { from + most - 1 }
+        let req = with_header(http.ClientRequest.get(signed(bucket, .Get, key, [], OWN)?), "Range", "bytes=${from}-${last}")?
+        let r = exchange(req.with_max_response_bytes(most.saturating_add(1024)), timeout)?
+        // Past the end, there's nothing more.
+        if r.status == 416 { return [] }
+        if r.status != 200 && r.status != 206 { fail refusal(r) }
+        if r.body.len() > most { r.body[0..most].to_vec() } else { r.body.clone() }
+    }
+
+    fn put(key: str, bytes: [u8], content_type: str) fails { Error } {
+        let req = with_header(http.ClientRequest.put(signed(bucket, .Put, key, [], OWN)?), "Content-Type", content_type)?
+        let r = exchange(req.with_bytes_body(bytes.to_vec()), timeout)?
+        if !r.is_ok() { fail refusal(r) }
+    }
+
+    fn delete(key: str) fails { Error } {
+        let r = exchange(http.ClientRequest.delete(signed(bucket, .Delete, key, [], OWN)?), timeout)?
+        if !r.is_ok() && r.status != 404 { fail refusal(r) }
+    }
+
+    fn get_url(key: str, response: Overrides, expires: Expiry) -> str fails { Error } {
+        bucket.get_url(key, response, expires, std.sys.Clock.wall()) catch {
+            BadEndpoint { endpoint } => fail bad_endpoint(endpoint)
+            s3.sigv4.Error { kind, message } => fail .Signing(s3.sigv4.Error { kind, message: message.clone() })
+        }
+    }
+
+    fn put_url(key: str, expires: Expiry) -> str fails { Error } { signed(bucket, .Put, key, [], expires)? }
+
+    fn upload_form(policy: Policy) -> Form fails { Error } {
+        bucket.upload_form(policy, std.sys.Clock.wall()) catch {
+            BadEndpoint { endpoint } => fail bad_endpoint(endpoint)
+            s3.sigv4.Error { kind, message } => fail .Signing(s3.sigv4.Error { kind, message: message.clone() })
+        }
+    }
+
+    fn origin() -> str fails { Error } { bucket.origin() catch { BadEndpoint { endpoint } => fail bad_endpoint(endpoint) } }
+}
+
+/// `s3.sigv4`'s name for an endpoint it can't use.
+priv fn bad_endpoint(endpoint: str) -> Error {
+    .Signing(s3.sigv4.Error { kind: .InvalidUrl, message: "the endpoint isn't http(s)://host[:port]: ${endpoint}" })
+}
+
+/// A URL presigned from now.
+priv fn signed(b: Bucket, method: http.Method, key: str, params: [(str, str)], expires: Expiry) -> str
+needs { std.sys.Clock, crypto.Crypto }
+fails { Error } {
+    b.presign(method, key, params, expires, std.sys.Clock.wall()) catch {
+        BadEndpoint { endpoint } => fail bad_endpoint(endpoint)
+        s3.sigv4.Error { kind, message } => fail .Signing(s3.sigv4.Error { kind, message: message.clone() })
+    }
+}
+
+priv fn with_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { Error } {
+    req.with_header(name, value) catch { _ => fail .Strange("a header ${name} that HTTP can't send") }
+}
+
+/// The answer to `req`, whatever its status.
+priv fn exchange(move req: http.ClientRequest, timeout: http.ClientTimeout) -> http.ClientResponse needs { http.Client } fails { Error } {
+    http.Client.execute(req.with_timeout(timeout)) catch {
+        // Not the URL: it's signed.
+        http.ClientError.Request { kind, .. } => fail .Unreachable("${kind}")
+        http.ClientError.Response { kind, .. } => fail .Unreachable("${kind}")
+    }
+}
+
+/// The error in an answer that isn't a success.
+priv fn refusal(r: http.ClientResponse) -> Error {
+    let code = first_text(r.body.view_of(), "Code") ?? .None
+    .Refused { status: r.status, code: code ?? "" }
+}
+
+/// The body of the answer to `req`, which must be a success.
+priv fn send(move req: http.ClientRequest, timeout: http.ClientTimeout) -> Vec<u8> needs { http.Client } fails { Error } {
+    let r = exchange(move req, timeout)?
+    if !r.is_ok() { fail refusal(r) }
+    r.body
+}

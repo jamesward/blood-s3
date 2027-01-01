@@ -1,0 +1,175 @@
+/// Browser uploads: a form that a page POSTs straight to the bucket, with a policy that says what it may send (S3's POST policy,
+/// signed with SigV4).
+namespace bucket
+
+/// A form field that a policy can hold to a value. The form's other fields (`bucket`, `policy` and `x-amz-*`) are the policy's
+/// own.
+@derive(Eq, Show)
+pub enum Field {
+    ContentType
+    ContentDisposition
+    CacheControl
+    /// `acl`: `private`, `public-read`, ...
+    Acl
+    /// `success_action_redirect`: where S3 sends the browser when the file is in.
+    Redirect
+    /// `success_action_status`: `200`, `201` or `204`, when there's no redirect.
+    Status
+    /// `x-amz-server-side-encryption`.
+    ServerSideEncryption
+    /// `x-amz-meta-<name>`, which `Objects.head` gives back.
+    Meta { name: str }
+}
+
+/// The field's name in the form, as a page names its `<input>`: `x-amz-meta-title`.
+pub fn Field.form_name(f: Field) -> str {
+    match f {
+        .ContentType => "Content-Type"
+        .ContentDisposition => "Content-Disposition"
+        .CacheControl => "Cache-Control"
+        .Acl => "acl"
+        .Redirect => "success_action_redirect"
+        .Status => "success_action_status"
+        .ServerSideEncryption => "x-amz-server-side-encryption"
+        .Meta { name } => "x-amz-meta-${name}"
+    }
+}
+
+/// What a field's value must be.
+@derive(Eq, Show)
+pub enum Match {
+    /// Exactly this. The form has the field already.
+    Is(str)
+    /// Anything that starts with this (`""` for anything). The page adds the field, or the browser's user fills it in.
+    StartsWith(str)
+}
+
+@derive(Eq, Show)
+pub struct Condition { pub field: Field, pub value: Match }
+
+/// The least and the most bytes the file may have (`content-length-range`).
+@derive(Copy, Eq, Show)
+pub struct Sizes { pub least: u64 = 0, pub most: u64 }
+
+/// What a form may upload.
+@derive(Eq, Show)
+pub struct Policy {
+    /// The key the file goes to.
+    pub key: Match
+    pub conditions: Vec<Condition> = []
+    pub sizes: Option<Sizes> = .None
+    /// How long the form can be sent: 15 minutes unless said.
+    pub expires: Expiry = 900
+}
+
+/// A form that a browser sends to the bucket: where it goes, and its fields, in order. The file comes after them, as the
+/// field `file`.
+@derive(Eq, Show)
+pub struct Form { pub url: str, pub fields: Vec<(str, str)> }
+
+/// A form that uploads what `p` allows, from `now`.
+pub fn Bucket.upload_form(b: Bucket, p: Policy, now: std.time.Timestamp) -> Form
+needs { crypto.Crypto }
+fails { BadEndpoint, s3.sigv4.Error } {
+    let origin = b.origin()?
+    check_signable(b, now)?
+    let dt = std.time.utc(now)
+    let day = std.time.format_civil(dt, "%Y%m%d")
+    let stamp = std.time.format_civil(dt, "%Y%m%dT%H%M%SZ")
+    let until = std.time.add(now, std.time.seconds(p.expires.to_i64())) catch { std.Overflow {} => fail oops(.InvalidTimestamp, "the form's expiry is past what can be written") }
+    let credential = "${b.credentials.access_key_id}/${day}/${b.location}/s3/aws4_request"
+
+    let conditions: Vec<str> = [exact("bucket", b.name)]
+    let fields: Vec<(str, str)> = []
+    conditions.push(condition("key", p.key))
+    if p.key is .Is(k) { fields.push(("key", k.clone())) }
+    for c in p.conditions {
+        let name = c.field.form_name()
+        conditions.push(condition(name, c.value))
+        if c.value is .Is(v) { fields.push((name.clone(), v.clone())) }
+    }
+    if p.sizes is .Some(s) { conditions.push("[\"content-length-range\",${s.least},${s.most}]") }
+    conditions.push(exact("x-amz-credential", credential))
+    conditions.push(exact("x-amz-algorithm", ALGORITHM))
+    conditions.push(exact("x-amz-date", stamp))
+    fields.push(("x-amz-algorithm", ALGORITHM))
+    fields.push(("x-amz-credential", credential.clone()))
+    fields.push(("x-amz-date", stamp.clone()))
+    if b.credentials.session_token is .Some(token) {
+        conditions.push(exact("x-amz-security-token", token.expose().to_owned()))
+        fields.push(("x-amz-security-token", token.expose().to_owned()))
+    }
+    let expiration = std.time.format_civil(std.time.utc(until), "%Y-%m-%dT%H:%M:%S.000Z")
+    let json = "{\"expiration\":${std.json.encode(expiration)},\"conditions\":[${std.text.join(conditions, ",")}]}"
+    let policy = std.enc.base64_str(std.bytes.of_str(json), .Standard)
+    let signature = sign_policy(b.credentials, b.location, day, policy)?
+    fields.push(("policy", policy))
+    fields.push(("x-amz-signature", signature))
+    Form { url: if b.in_path { "${origin}/${b.name}" } else { "${origin}/" }, fields }
+}
+
+priv const ALGORITHM: str = "AWS4-HMAC-SHA256"
+
+priv fn exact(name: str, value: str) -> str { "{${std.json.encode(name)}:${std.json.encode(value)}}" }
+
+priv fn condition(name: str, m: Match) -> str {
+    match m {
+        .Is(v) => exact(name, v)
+        .StartsWith(prefix) => {
+            // `$` and the field's name.
+            let variable = "$$"
+            variable.push(name)
+            "[\"starts-with\",${std.json.encode(variable)},${std.json.encode(prefix)}]"
+        }
+    }
+}
+
+priv fn oops(kind: s3.sigv4.Error.Kind, message: str) -> s3.sigv4.Error { s3.sigv4.Error { kind, message: message.clone() } }
+
+/// What `s3.sigv4` checks before it signs, for what a policy's signature needs: the keys, the region and the time.
+priv fn check_signable(b: Bucket, now: std.time.Timestamp) fails { s3.sigv4.Error } {
+    let c = b.credentials
+    if c.access_key_id.is_empty() || !plain(c.access_key_id) { fail oops(.InvalidCredentials, "access_key_id is empty or has an invalid byte") }
+    let secret = c.secret_access_key.expose()
+    if secret.is_empty() { fail oops(.InvalidCredentials, "secret_access_key must not be empty") }
+    for i in 0..secret.len() { if secret.byte(i) < 0x20 || secret.byte(i) == 0x7f { fail oops(.InvalidCredentials, "secret_access_key contains a control byte") } }
+    if c.session_token is .Some(t) {
+        let raw = t.expose()
+        if raw.is_empty() { fail oops(.InvalidCredentials, "session_token must not be empty") }
+        for i in 0..raw.len() { if raw.byte(i) <= 0x20 || raw.byte(i) == 0x7f { fail oops(.InvalidCredentials, "session_token contains a space or control byte") } }
+    }
+    if b.location.is_empty() || !plain(b.location) { fail oops(.InvalidScope, "region is empty or has an invalid byte") }
+    if now.ns < 0 { fail oops(.InvalidTimestamp, "timestamp must not precede 1970-01-01T00:00:00Z") }
+}
+
+/// Printable ASCII, without a space, `/` or `,`: what can go between the slashes of a credential scope.
+priv fn plain(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 0x20 || c >= 0x7f || c == '/' || c == ',' { return false }
+    }
+    true
+}
+
+/// The signature of a base64 policy: HMAC-SHA256 with SigV4's signing key for S3 on `day` (`20151229`), in hex. `s3.sigv4` keeps
+/// its derivation of that key to itself, so this derives it again.
+priv fn sign_policy(c: s3.sigv4.Credentials, location: str, day: str, policy: str) -> str needs { crypto.Crypto } fails { s3.sigv4.Error } {
+    let secret = c.secret_access_key.expose()
+    let first: Vec<u8> = Vec.with_capacity(4 + secret.len())
+    defer std.crypto.Wipe.wipe_in_place(mut first)
+    first.push_bytes(b"AWS4")
+    first.push_bytes(secret)
+    let k_date = hmac(first.view_of(), std.bytes.of_str(day).view_of())?
+    defer std.crypto.Wipe.wipe_in_place(mut k_date)
+    let k_region = hmac(k_date, std.bytes.of_str(location).view_of())?
+    defer std.crypto.Wipe.wipe_in_place(mut k_region)
+    let k_service = hmac(k_region, b"s3")?
+    defer std.crypto.Wipe.wipe_in_place(mut k_service)
+    let k_signing = hmac(k_service, b"aws4_request")?
+    defer std.crypto.Wipe.wipe_in_place(mut k_signing)
+    std.enc.hex_32(hmac(k_signing, std.bytes.of_str(policy).view_of())?)
+}
+
+priv fn hmac(key: [u8], data: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { s3.sigv4.Error } {
+    crypto.hmac.sha256(key, data) catch { _ => fail oops(.Crypto, "HMAC-SHA-256 computation failed") }
+}
