@@ -41,7 +41,7 @@ pub layer Objects.Memory: Objects, ObjectsCtrl {
             let meta: Vec<(str, str)> = []
             for (name, value) in all {
                 let lower = std.text.ascii_lower_str(name)
-                if lower.starts_with(META) { meta.push((lower[META.len()..lower.len()].clone(), value.clone())) }
+                if lower.starts_with(META) { meta.push((lower[META.len()..lower.len()].clone(), value.trim())) }
             }
             keep(mut m.stored, Stored { key: key.clone(), bytes: file.to_vec(), content_type: field(all.view_of(), "Content-Type"), meta })
             if field(all.view_of(), "success_action_redirect") is .Some(_) { return 303 }
@@ -86,9 +86,11 @@ pub layer Objects.Memory: Objects, ObjectsCtrl {
         found ?? fail .Refused { status: 404, code: "NoSuchKey" }
     }
 
-    fn put(key: str, bytes: [u8], content_type: str) fails { Error } {
+    fn put(key: str, bytes: [u8], content_type: str, meta: [(str, str)]) fails { Error } {
+        // Without spaces at the ends, as S3 keeps them.
+        let kept_meta = [(std.text.ascii_lower_str(name), value.trim()) for (name, value) in meta]
         std.sync.Shared.with_mutex(kept, { mut m =>
-            keep(mut m.stored, Stored { key: key.clone(), bytes: bytes.to_vec(), content_type: .Some(content_type.clone()), meta: [] })
+            keep(mut m.stored, Stored { key: key.clone(), bytes: bytes.to_vec(), content_type: .Some(content_type.clone()), meta: kept_meta.clone() })
         })
     }
 

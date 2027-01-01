@@ -19,9 +19,10 @@ test "objects are put, read in ranges, described, got from URLs and deleted, all
         with_bucket("media", []) { b =>
             provide { bucket.Objects.Live(b.clone(), bucket.TIMEOUT) } {
                 assert bucket.Objects.head("show 1/a+b é.txt")?.is_none()
-                bucket.Objects.put("show 1/a+b é.txt", std.bytes.of_str("hello, world").view_of(), "text/plain")?
+                bucket.Objects.put("show 1/a+b é.txt", std.bytes.of_str("hello, world").view_of(), "text/plain", [("Title", "Zoë 🎉"), ("by", "sam")])?
                 let h = bucket.Objects.head("show 1/a+b é.txt")? ?? bucket.Head { size: 0, content_type: .None, meta: [] }
                 assert h.size == 12 && h.content_type == .Some("text/plain")
+                assert h.meta_value("title") == .Some("Zoë 🎉") && h.meta_value("by") == .Some("sam")
                 assert bucket.Objects.read("show 1/a+b é.txt", 7, 100)? == std.bytes.of_str("world")
                 assert bucket.Objects.read("show 1/a+b é.txt", 0, 5)? == std.bytes.of_str("hello")
                 assert bucket.Objects.read("show 1/a+b é.txt", 12, 5)?.is_empty()
@@ -82,6 +83,11 @@ test "Floci holds a form to its policy: the signature, the conditions, the sizes
                 assert html.status == 403 && text(html).contains("<Code>AccessDenied</Code>")
                 let elsewhere = bucket.Form { url: form.url.clone(), fields: [if k == "key" { ("key", "other") } else { (k.clone(), v.clone()) } for (k, v) in form.fields] }
                 assert submit(elsewhere, fields.view_of(), std.bytes.of_str("abc").view_of())?.status == 403
+                // Floci takes a field that the policy doesn't name, where AWS refuses it (`bucket/live_tests.blood`). When this
+                // fails, Floci does as AWS does: update AGENTS.md.
+                let extra: Vec<(str, str)> = fields.clone()
+                extra.push(("x-amz-meta-extra", "x"))
+                assert submit(form, extra.view_of(), std.bytes.of_str("abc").view_of())?.status == 303
             }
             let late = b.upload_form(p, std.time.Timestamp { ns: 1_000_000_000_000_000_000 }) catch { _ => fail bucket.Error.Strange("no form") }
             let expired = submit(late, fields.view_of(), std.bytes.of_str("abc").view_of())?
@@ -121,6 +127,13 @@ test "a file is made of parts sent to presigned URLs, in any order, also when on
                 assert try { bucket.finish_with_what_arrived(gone)? } == .Err(.NoParts)
                 bucket.Uploads.abort(gone)?
                 assert try { bucket.Uploads.parts(gone)? } is .Err(.Refused { .. })
+
+                // Dropping the bucket aborts what's open and deletes what's in it, and there's nothing to drop after.
+                let open_one = bucket.Uploads.start("show 1/cy.webm", "video/webm")?
+                assert put(bucket.Uploads.part_url(open_one, 1, 60)?, 'o', 10)? == 200
+                b.drop()?
+                assert try { bucket.Uploads.start("k", "video/webm")? } == .Err(.Refused { status: 404, code: "NoSuchBucket" })
+                b.drop()?
             }
             provide { bucket.Uploads.Live(forged(b), bucket.TIMEOUT) } {
                 assert try { bucket.Uploads.start("k", "video/webm")? } == .Err(.Refused { status: 403, code: "SignatureDoesNotMatch" })

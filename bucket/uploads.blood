@@ -84,9 +84,12 @@ pub layer Uploads.Live(move bucket: Bucket, timeout: http.ClientTimeout): Upload
         if first_text(body.view_of(), "Code")? is .Some(code) { fail .Refused { status: 200, code } }
     }
 
-    fn abort(upload: Upload) fails { Error } {
-        let _ = send(http.ClientRequest.delete(signed(bucket, .Delete, upload.key, [("uploadId", upload.id.clone())], OWN)?), timeout)?
-    }
+    fn abort(upload: Upload) fails { Error } { abort_upload(bucket, upload, timeout)? }
+}
+
+/// AbortMultipartUpload.
+priv fn abort_upload(b: Bucket, upload: Upload, timeout: http.ClientTimeout) needs { http.Client, std.sys.Clock, crypto.Crypto } fails { Error } {
+    let _ = send(http.ClientRequest.delete(signed(b, .Delete, upload.key, [("uploadId", upload.id.clone())], OWN)?), timeout)?
 }
 
 /// The parts in the answer to a listing.

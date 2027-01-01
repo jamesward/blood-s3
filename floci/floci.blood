@@ -30,15 +30,8 @@ fails { testcontainers.Error, bucket.Error, E } {
     }?
 }
 
-/// Sends `form` with `fields` added and `file`, as a browser's `multipart/form-data` POST does.
+/// Sends `form` with `fields` added and `file`, as a browser's `multipart/form-data` POST does: `bucket.Form.submit`, which
+/// works with any server.
 pub fn submit(form: bucket.Form, fields: [(str, str)], file: [u8]) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
-    let boundary = "----blood-s3-boundary"
-    let body = std.bytes.Bytes.new()
-    for (name, value) in form.fields { body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${name}\"\r\n\r\n${value}\r\n") }
-    for (name, value) in fields { body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${name}\"\r\n\r\n${value}\r\n") }
-    body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"file\"\r\nContent-Type: application/octet-stream\r\n\r\n")
-    body.push_bytes(file)
-    body.push_str("\r\n--${boundary}--\r\n")
-    let req = http.ClientRequest.post(form.url).with_header("Content-Type", "multipart/form-data; boundary=${boundary}")?
-    http.Client.execute(req.with_bytes_body(std.bytes.Bytes.into_vec(move body)))?
+    form.submit(fields, file)?
 }

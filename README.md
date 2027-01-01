@@ -15,7 +15,7 @@ It adds to Blood's `s3.sigv4`, which signs requests and has no client: it takes 
   answer with (`inline` or `attachment`, with any file name as RFC 5987 writes it).
 - POST policy forms, which `s3.sigv4` doesn't sign, with conditions on the key, the size, the type,
   `x-amz-meta-*` and the redirect.
-- `bucket.Objects` (head with size, type and metadata, ranges, put, delete, URLs, forms) and
+- `bucket.Objects` (head with size, type and metadata, ranges, put with metadata, delete, URLs, forms) and
   `bucket.Uploads` (multipart: start, part URLs, the parts that arrived, finish, abort), each with
   a `Live` layer over any `http.Client`, a `Memory` layer and a `None` layer.
 - S3's XML: its errors' `<Code>`, multipart's answers and bodies, CORS rules.
@@ -114,8 +114,9 @@ pub fn readme.uploaded(id: str) -> Option<(str, str)> needs { bucket.Objects } f
 }
 ```
 
-`head` decodes the metadata that S3 gives back as encoded words (RFC 2047). `Objects.put_url` is
-a URL a browser can `PUT` a file to; a bucket needs a CORS rule for that (`Bucket.put_cors`).
+`head` decodes the metadata that S3 gives back as encoded words (RFC 2047), in as many words as
+it takes; S3 drops the spaces at the ends of a value. `Objects.put` takes metadata too. `Objects.put_url`
+is a URL a browser can `PUT` a file to; a bucket needs a CORS rule for that (`Bucket.put_cors`).
 
 ## Multipart uploads
 
@@ -163,6 +164,11 @@ provide { bucket.Objects.Memory } {
 `bucket.floci.with_bucket(name, cors) { b => ... }` runs Floci 2.8.0 with signature checking, makes
 the bucket with those CORS rules and gives it to the block. Floci checks presigned URLs and POST
 forms (their signatures, conditions, sizes and expiry) as AWS does, but takes form fields that the
-policy doesn't name, and gives metadata back as Latin-1 rather than as encoded words.
-`bucket.floci.submit` POSTs a form as a browser does. `Bucket.create` (which takes a bucket that's
-there already) and `Bucket.put_cors` are for emulators in development too.
+policy doesn't name, and gives metadata from a form back as Latin-1 rather than as encoded words.
+`Form.submit` POSTs a form as a browser does, to any server (`bucket.floci.submit` is the same).
+`Bucket.create` (in the bucket's region; one that's there already and the keys' own is made),
+`Bucket.put_cors` and `Bucket.drop` (the bucket and all that's in it) are for emulators in
+development too, and for a test's own bucket.
+
+`bucket/live_tests.blood` runs all of this against AWS S3 itself, in buckets it makes and deletes,
+when `S3_LIVE=1` is set with keys in the environment (`AGENTS.md`).
