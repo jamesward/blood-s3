@@ -3,3 +3,6 @@
 
 # IDE
 .idea/
+
+# Local secrets (AWS keys for the live test)
+.env
