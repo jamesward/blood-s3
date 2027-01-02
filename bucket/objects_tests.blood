@@ -186,3 +186,44 @@ test "a bucket that's there already is made, and CORS goes with its digest" {
         assert sent[3].headers.get("Content-MD5") == .Some("J3TxzV8GpQHibOTColCVcg==") && sent[3].url.contains("&X-Amz-SignedHeaders=content-md5%3Bhost&")
     }
 }
+
+test "an empty key is refused, since its URL is the bucket's own" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited, Objects.Live(stub_bucket(), TIMEOUT), Uploads.Live(stub_bucket(), TIMEOUT) } {
+        http.ClientStubCtrl.set_default_reply(.Some(reply(200, "")))
+        let u = Upload { key: "", id: "u" }
+        assert try { Objects.head("")? } is .Err(.Signing(_))
+        assert try { Objects.read("", 0, 10)? } is .Err(.Signing(_))
+        assert try { Objects.put("", std.bytes.of_str("a").view_of(), "text/plain")? } is .Err(.Signing(_))
+        assert try { Objects.delete("")? } is .Err(.Signing(_))
+        assert try { Objects.get_url("", Overrides {}, 60)? } is .Err(.Signing(_))
+        assert try { Objects.put_url("", 60)? } is .Err(.Signing(_))
+        assert try { Uploads.start("", "video/webm")? } is .Err(.Signing(_))
+        assert try { Uploads.part_url(u, 1, 60)? } is .Err(.Signing(_))
+        assert try { Uploads.parts(u)? } is .Err(.Signing(_))
+        assert try { Uploads.finish(u, [])? } is .Err(.Signing(_))
+        assert try { Uploads.abort(u)? } is .Err(.Signing(_))
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "a read to the end of anything doesn't overflow, and takes only a range's answer past the start" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited, Objects.Live(stub_bucket(), TIMEOUT) } {
+        http.ClientStubCtrl.set_default_reply(.Some(reply(206, "bc")))
+        assert Objects.read("k", 1, std.u64.MAX)? == std.bytes.of_str("bc")
+        // A server that ignores `Range` sends the object from its start.
+        http.ClientStubCtrl.set_default_reply(.Some(reply(200, "abc")))
+        assert try { Objects.read("k", 1, 2)? } is .Err(.Strange { .. })
+        assert Objects.read("k", 0, 2)? == std.bytes.of_str("ab")
+    }
+}
+
+test "an answer that doesn't say an upload was finished, or which parts there are, isn't taken for one" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), crypto.Unaudited, Uploads.Live(stub_bucket(), TIMEOUT) } {
+        let u = Upload { key: "k", id: "u" }
+        for body in ["", "<Error>", "<Error><Code>InternalError", "<html></html>"] {
+            http.ClientStubCtrl.set_default_reply(.Some(reply(200, body)))
+            assert try { Uploads.finish(u, [Part { number: 1, etag: "x", size: 1 }])? } is .Err(.Strange { .. })
+            assert try { Uploads.parts(u)? } is .Err(.Strange { .. })
+        }
+    }
+}

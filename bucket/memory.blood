@@ -67,6 +67,7 @@ pub layer Objects.Memory: Objects, ObjectsCtrl {
     }
 
     fn head(key: str) -> Option<Head> fails { Error } {
+        named(key)?
         std.sync.Shared.with_mutex(kept, { mut m =>
             for s in m.stored { if s.key == key { return .Some(Head { size: s.bytes.len(), content_type: s.content_type.clone(), meta: s.meta.clone() }) } }
             .None
@@ -74,6 +75,7 @@ pub layer Objects.Memory: Objects, ObjectsCtrl {
     }
 
     fn read(key: str, from: u64, most: u64) -> Vec<u8> fails { Error } {
+        named(key)?
         let found: Option<Vec<u8>> = std.sync.Shared.with_mutex(kept, { mut m =>
             for s in m.stored {
                 if s.key != key { continue }
@@ -87,6 +89,7 @@ pub layer Objects.Memory: Objects, ObjectsCtrl {
     }
 
     fn put(key: str, bytes: [u8], content_type: str, meta: [(str, str)]) fails { Error } {
+        named(key)?
         // Without spaces at the ends, as S3 keeps them.
         let kept_meta = [(std.text.ascii_lower_str(name), value.trim()) for (name, value) in meta]
         std.sync.Shared.with_mutex(kept, { mut m =>
@@ -95,16 +98,24 @@ pub layer Objects.Memory: Objects, ObjectsCtrl {
     }
 
     fn delete(key: str) fails { Error } {
+        named(key)?
         std.sync.Shared.with_mutex(kept, { mut m =>
             m.stored = [s.clone() for s in m.stored if s.key != key]
         })
     }
 
-    fn get_url(key: str, _response: Overrides, _expires: Expiry) -> str fails { Error } { "memory:get/${encoded(key)}" }
+    fn get_url(key: str, _response: Overrides, _expires: Expiry) -> str fails { Error } {
+        named(key)?
+        "memory:get/${encoded(key)}"
+    }
 
-    fn put_url(key: str, _expires: Expiry) -> str fails { Error } { "memory:put/${encoded(key)}" }
+    fn put_url(key: str, _expires: Expiry) -> str fails { Error } {
+        named(key)?
+        "memory:put/${encoded(key)}"
+    }
 
     fn upload_form(policy: Policy) -> Form fails { Error } {
+        check_exact(policy.key) catch { s3.sigv4.Error { kind, message } => fail .Signing(s3.sigv4.Error { kind, message: message.clone() }) }
         let id = std.sync.Shared.with_mutex(kept, { mut m =>
             m.policies.push(policy.clone())
             m.policies.len() - 1
@@ -194,6 +205,7 @@ pub layer Uploads.Memory: Uploads, UploadsCtrl {
     }
 
     fn start(key: str, _content_type: str) -> Upload fails { Error } {
+        named(key)?
         std.sync.Shared.with_mutex(kept, { mut all =>
             let upload = Upload { key: key.clone(), id: "${all.len()}" }
             all.push(Kept { upload: upload.clone(), parts: [], open: true })

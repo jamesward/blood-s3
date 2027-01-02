@@ -58,6 +58,27 @@ leaves its bucket: `aws s3api list-buckets --query "Buckets[?starts_with(Name, '
 - Every URL is signed by `s3.sigv4.presign_url`, the server's own requests too: one way of signing.
 - Keep `blood lint` free of findings.
 
+## Hostile input
+
+Who can send what: a server's users choose keys, metadata, file names and types; whoever holds a URL or form sends what S3
+takes of it; and the server answering may be broken. Keep these:
+
+- No URL of an object or upload is signed for an empty key (`check_key`): it would be the bucket's own, which lists it and
+  deletes it. Only `admin.blood` signs the bucket's.
+- `upload_form` refuses an exact key with `${filename}`, which S3 replaces with the file's name.
+- `Form.submit` escapes names and picks a boundary that nothing it sends holds.
+- `Uploads.finish` wants an `ETag` and `parts` an `IsTruncated` before it believes a 200.
+- `Objects.read` takes a 200 only from byte 0, and always has room for S3's error.
+- Responses are capped by `http.Client` (8 MiB by default, less for `read`); `parts` stops after 11 pages.
+
+What the library leaves to its users, and what's still open:
+
+- `Head.meta` is user content, decoded: it can hold CR, LF and NUL. Don't put it in a header or HTML unchecked.
+- `put_url` and part URLs don't limit size, and `put_url` not the content type (serve uploads from another origin, or set the
+  type with `Overrides`). A `Policy` without `sizes` doesn't limit size.
+- Some keys that a form with `.StartsWith` lets its holder pick can't be read or deleted through this library, since
+  `s3.sigv4` refuses to sign them.
+
 ## Maintenance routine
 
 `.factory/MAINTENANCE.md`, run by a scheduled routine.

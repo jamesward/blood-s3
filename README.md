@@ -139,8 +139,8 @@ parts. `bucket.finish_with_what_arrived` finishes with whatever came, and fails 
 
 `bucket.Error` is `Refused { status, code }` (S3's answer and the `<Code>` in it, also when it
 comes with a 200, as finishing an upload can), `Unreachable`, `Strange` (an answer S3 doesn't
-send), `Signing(s3.sigv4.Error)` (what `s3.sigv4` refused to sign, such as a key with `?`, `#`, CR,
-LF or NUL), `NoParts` and `NoBucket`. A `HEAD` that finds nothing is `None`, a range past the end
+send), `Signing(s3.sigv4.Error)` (what `s3.sigv4` refused to sign, such as an empty key, or one with `?`,
+`#`, CR, LF or NUL), `NoParts` and `NoBucket`. A `HEAD` that finds nothing is `None`, a range past the end
 is empty, and deleting what isn't there succeeds.
 
 The functions on `bucket.Bucket` (`presign`, `get_url`, `put_url`, `upload_form`, `origin`) take

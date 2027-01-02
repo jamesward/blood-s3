@@ -97,3 +97,34 @@ test "a form isn't signed with keys that s3.sigv4 wouldn't sign with" {
     assert form_refusal(Bucket { location: "", ..post_example() }) == .Some(.InvalidScope)
     assert form_refusal(post_example()) == .None
 }
+
+test "nothing a form sends can end its part early or add a part" {
+    let mark = "------blood-s3-boundary"
+    let evil = "a\r\n${mark}\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nmine\r\n${mark}xx--"
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 204, headers: http.ClientHeaders.new(), body: [] }))
+        let form = Form { url: "http://127.0.0.1:4566/b", fields: [("key", "k")] }
+        let _ = form.submit([("title\"\r\nx", evil)], std.bytes.of_str("theirs ${mark}").view_of())?
+        let sent = http.ClientStubCtrl.requests()
+        let kind = sent[0].headers.get("Content-Type") ?? ""
+        let boundary = kind["multipart/form-data; boundary=".len()..kind.len()].clone()
+        let body = if sent[0].body is .Bytes { data } { std.text.from_utf8_lossy(data.view_of()).clone() } else { "" }
+        // Three parts and the end.
+        assert body.split("--${boundary}").len() == 5
+        assert body.contains("name=\"title%22%0D%0Ax\"")
+    }
+}
+
+test "a form's exact key can't leave part of itself to the file's name" {
+    provide { Objects.Memory, crypto.Unaudited, std.sys.Clock.Fixed } {
+        let p = Policy { key: .Is("shared/$${filename}") }
+        assert try { Objects.upload_form(p)? } is .Err(.Signing(_))
+        assert try { stub_form(p)? } is .Err(.Signing(_))
+    }
+}
+
+priv fn stub_form(p: Policy) -> Form needs { crypto.Crypto, std.sys.Clock } fails { Error } {
+    provide { http.Client.Stub(.empty()), Objects.Live(Bucket { endpoint: "http://127.0.0.1:4566", in_path: true, ..docs_bucket() }, TIMEOUT) } {
+        Objects.upload_form(p)?
+    }
+}

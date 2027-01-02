@@ -78,12 +78,18 @@ pub fn Bucket.path(b: Bucket, key: str) -> str {
 }
 
 /// A URL that allows `method` on `key` with these query parameters, from `now` for `expires` seconds. Whoever has it needs no
-/// key. An empty value is written as `name=`. `s3.sigv4` refuses a key with `?`, `#`, CR, LF or NUL, empty keys and a region
-/// it can't sign for.
+/// key. An empty value is written as `name=`. An empty key is refused: its URL would be the bucket's own, which lists its
+/// objects and deletes it. `s3.sigv4` refuses a key with `?`, `#`, CR, LF or NUL and a region it can't sign for.
 pub fn Bucket.presign(b: Bucket, method: http.Method, key: str, params: [(str, str)], expires: Expiry, now: std.time.Timestamp) -> str
 needs { crypto.Crypto }
 fails { BadEndpoint, s3.sigv4.Error } {
+    check_key(key)?
     presign_with(b, method, key, params, [], expires, now)?
+}
+
+/// Every URL of an object is checked here: with no key it's the bucket's (`Bucket.path`).
+priv fn check_key(key: str) fails { s3.sigv4.Error } {
+    if key.is_empty() { fail oops(.InvalidUrl, "the key is empty") }
 }
 
 /// `Bucket.presign`, with the values of these headers signed too: the request must send them. S3 wants `Content-MD5` signed.

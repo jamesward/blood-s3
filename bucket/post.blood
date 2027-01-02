@@ -67,11 +67,13 @@ pub struct Policy {
 @derive(Eq, Show)
 pub struct Form { pub url: str, pub fields: Vec<(str, str)> }
 
-/// A form that uploads what `p` allows, from `now`.
+/// A form that uploads what `p` allows, from `now`. An exact key with `$${filename}` in it is refused: S3 puts the file's name
+/// there, which is its sender's choice.
 pub fn Bucket.upload_form(b: Bucket, p: Policy, now: std.time.Timestamp) -> Form
 needs { crypto.Crypto }
 fails { BadEndpoint, s3.sigv4.Error } {
     let origin = b.origin()?
+    check_exact(p.key)?
     check_signable(b, now)?
     let dt = std.time.utc(now)
     let day = std.time.format_civil(dt, "%Y%m%d")
@@ -109,6 +111,10 @@ fails { BadEndpoint, s3.sigv4.Error } {
 }
 
 priv const ALGORITHM: str = "AWS4-HMAC-SHA256"
+
+priv fn check_exact(key: Match) fails { s3.sigv4.Error } {
+    if key is .Is(k) && k.contains("$${filename}") { fail oops(.InvalidUrl, "an exact key can't hold $${filename}") }
+}
 
 priv fn exact(name: str, value: str) -> str { "{${std.json.encode(name)}:${std.json.encode(value)}}" }
 
@@ -175,15 +181,42 @@ priv fn hmac(key: [u8], data: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { 
 }
 
 /// Sends the form with `fields` added (the page's and the user's) and `file`, as a browser's `multipart/form-data` POST does,
-/// to whichever server the form is for.
+/// to whichever server the form is for. Names are escaped as browsers escape them, and the boundary is one that nothing sent
+/// holds, so no value or file can end its part early.
 pub fn Form.submit(form: Form, fields: [(str, str)], file: [u8]) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
-    let boundary = "----blood-s3-boundary"
+    let xs = xs_needed(file)
+    for (_, value) in form.fields { xs = std.num.max(xs, xs_needed(std.bytes.of_str(value).view_of())) }
+    for (_, value) in fields { xs = std.num.max(xs, xs_needed(std.bytes.of_str(value).view_of())) }
+    let boundary = "${BOUNDARY}"
+    for _ in 0..xs { boundary.push("x") }
     let body = std.bytes.Bytes.new()
-    for (name, value) in form.fields { body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${name}\"\r\n\r\n${value}\r\n") }
-    for (name, value) in fields { body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${name}\"\r\n\r\n${value}\r\n") }
+    for (name, value) in form.fields { body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${part_name(name)}\"\r\n\r\n${value}\r\n") }
+    for (name, value) in fields { body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${part_name(name)}\"\r\n\r\n${value}\r\n") }
     body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"file\"\r\nContent-Type: application/octet-stream\r\n\r\n")
     body.push_bytes(file)
     body.push_str("\r\n--${boundary}--\r\n")
     let req = http.ClientRequest.post(form.url).with_header("Content-Type", "multipart/form-data; boundary=${boundary}")?
     http.Client.execute(req.with_bytes_body(std.bytes.Bytes.into_vec(move body)))?
+}
+
+priv const BOUNDARY: str = "----blood-s3-boundary"
+
+/// A field's name as a browser writes it between the quotes.
+priv fn part_name(name: str) -> str { name.replace("\r", "%0D").replace("\n", "%0A").replace("\"", "%22") }
+
+/// How many `x` a boundary needs after `BOUNDARY` for `content` not to hold it: one more than follow it anywhere there.
+priv fn xs_needed(content: [u8]) -> u64 {
+    let mark = std.bytes.of_str(BOUNDARY)
+    let needed: u64 = 0
+    let i: u64 = 0
+    while i + mark.len() <= content.len() {
+        let j: u64 = 0
+        while j < mark.len() && content[i + j] == mark[j] { j += 1 }
+        if j < mark.len() { i += 1; continue }
+        let end = i + mark.len()
+        while end < content.len() && content[end] == 'x' { end += 1 }
+        needed = std.num.max(needed, end - i - mark.len() + 1)
+        i = end
+    }
+    needed
 }
