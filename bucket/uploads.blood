@@ -51,6 +51,7 @@ pub layer Uploads.None: Uploads {
 /// minute, so there's one way of signing, and may take `timeout` (`TIMEOUT`, unless the caller knows better).
 pub layer Uploads.Live(move bucket: Bucket, timeout: http.ClientTimeout): Uploads needs { http.Client, std.sys.Clock, crypto.Crypto } {
     fn start(key: str, content_type: str) -> Upload fails { Error } {
+        named(key)?
         let req = with_header(http.ClientRequest.post(signed(bucket, .Post, key, [("uploads", "")], OWN)?), "Content-Type", content_type)?
         let body = send(move req, timeout)?
         let .Some(id) = first_text(body.view_of(), "UploadId")? else { fail .Strange("no UploadId") }
@@ -58,10 +59,12 @@ pub layer Uploads.Live(move bucket: Bucket, timeout: http.ClientTimeout): Upload
     }
 
     fn part_url(upload: Upload, number: PartNumber, expires: Expiry) -> str fails { Error } {
+        named(upload.key)?
         signed(bucket, .Put, upload.key, [("partNumber", "${number.to_u64()}"), ("uploadId", upload.id.clone())], expires)?
     }
 
     fn parts(upload: Upload) -> Vec<Part> fails { Error } {
+        named(upload.key)?
         let found: Vec<Part> = []
         // S3 lists 1000 at a time. There can't be more than ten such pages.
         for _ in 0..11 {
@@ -69,7 +72,9 @@ pub layer Uploads.Live(move bucket: Bucket, timeout: http.ClientTimeout): Upload
             let url = signed(bucket, .Get, upload.key, [("uploadId", upload.id.clone()), ("part-number-marker", after)], OWN)?
             let body = send(http.ClientRequest.get(url), timeout)?
             let page = read_parts(body.view_of())?
-            let more = first_text(body.view_of(), "IsTruncated")? == .Some("true")
+            // S3 always says, so an answer that doesn't isn't a whole listing.
+            let .Some(truncated) = first_text(body.view_of(), "IsTruncated")? else { fail .Strange("not a listing of parts") }
+            let more = truncated == "true"
             if page.is_empty() { break }
             found.append_move(move page)
             if !more { break }
@@ -78,13 +83,18 @@ pub layer Uploads.Live(move bucket: Bucket, timeout: http.ClientTimeout): Upload
     }
 
     fn finish(upload: Upload, parts: [Part]) fails { Error } {
+        named(upload.key)?
         let req = http.ClientRequest.post(signed(bucket, .Post, upload.key, [("uploadId", upload.id.clone())], OWN)?)
         let body = send(move req.with_text_body(finish_body(parts)?), timeout)?
         // S3 can find out that it failed after it has said 200.
         if first_text(body.view_of(), "Code")? is .Some(code) { fail .Refused { status: 200, code } }
+        if first_text(body.view_of(), "ETag")?.is_none() { fail .Strange("no ETag of the finished file") }
     }
 
-    fn abort(upload: Upload) fails { Error } { abort_upload(bucket, upload, timeout)? }
+    fn abort(upload: Upload) fails { Error } {
+        named(upload.key)?
+        abort_upload(bucket, upload, timeout)?
+    }
 }
 
 /// AbortMultipartUpload.

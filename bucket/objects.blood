@@ -38,6 +38,9 @@ pub fn Head.meta_value(h: Head, name: str) -> Option<str> {
 /// How long the server's own requests may take: 5 s to connect, 15 s to the headers, 30 s in all.
 pub const TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, total_ms: 30_000, idle_ms: 15_000 }
 
+/// The least a ranged read takes of an answer.
+priv const ERROR_ROOM: u64 = 65_536
+
 /// How long the URLs of the server's own requests are good for.
 priv const OWN: Expiry = 60
 
@@ -77,6 +80,7 @@ pub layer Objects.None: Objects {
 /// minute, so there's one way of signing, and may take `timeout` (`TIMEOUT`, unless the caller knows better).
 pub layer Objects.Live(move bucket: Bucket, timeout: http.ClientTimeout): Objects needs { http.Client, std.sys.Clock, crypto.Crypto } {
     fn head(key: str) -> Option<Head> fails { Error } {
+        named(key)?
         let r = exchange(http.ClientRequest.head(signed(bucket, .Head, key, [], OWN)?), timeout)?
         if r.status == 404 { return .None }
         if r.status != 200 { fail refusal(r) }
@@ -84,17 +88,22 @@ pub layer Objects.Live(move bucket: Bucket, timeout: http.ClientTimeout): Object
     }
 
     fn read(key: str, from: u64, most: u64) -> Vec<u8> fails { Error } {
+        named(key)?
         if most == 0 { return [] }
-        let last = if most - 1 > std.u64.MAX - from { std.u64.MAX } else { from + most - 1 }
+        let last = if most - 1 > std.u64.MAX - from { std.u64.MAX } else { from + (most - 1) }
         let req = with_header(http.ClientRequest.get(signed(bucket, .Get, key, [], OWN)?), "Range", "bytes=${from}-${last}")?
-        let r = exchange(req.with_max_response_bytes(most.saturating_add(1024)), timeout)?
+        // Room for S3's error, which can quote a long key, however little is read.
+        let r = exchange(req.with_max_response_bytes(most.saturating_add(ERROR_ROOM)), timeout)?
         // Past the end, there's nothing more.
         if r.status == 416 { return [] }
         if r.status != 200 && r.status != 206 { fail refusal(r) }
+        // A 200 is the whole object, from its start.
+        if r.status == 200 && from > 0 { fail .Strange("the whole object for a range") }
         if r.body.len() > most { r.body[0..most].to_vec() } else { r.body.clone() }
     }
 
     fn put(key: str, bytes: [u8], content_type: str, meta: [(str, str)]) fails { Error } {
+        named(key)?
         // In the query, where they're signed: S3 refuses `x-amz-*` headers that a presigned URL doesn't sign.
         let params = [("${META}${std.text.ascii_lower_str(name)}", header_word(value)) for (name, value) in meta]
         let req = with_header(http.ClientRequest.put(signed(bucket, .Put, key, params.view_of(), OWN)?), "Content-Type", content_type)?
@@ -102,7 +111,10 @@ pub layer Objects.Live(move bucket: Bucket, timeout: http.ClientTimeout): Object
         if !r.is_ok() { fail refusal(r) }
     }
 
-    fn delete(key: str) fails { Error } { delete_object(bucket, key, timeout)? }
+    fn delete(key: str) fails { Error } {
+        named(key)?
+        delete_object(bucket, key, timeout)?
+    }
 
     fn get_url(key: str, response: Overrides, expires: Expiry) -> str fails { Error } {
         bucket.get_url(key, response, expires, std.sys.Clock.wall()) catch {
@@ -111,7 +123,10 @@ pub layer Objects.Live(move bucket: Bucket, timeout: http.ClientTimeout): Object
         }
     }
 
-    fn put_url(key: str, expires: Expiry) -> str fails { Error } { signed(bucket, .Put, key, [], expires)? }
+    fn put_url(key: str, expires: Expiry) -> str fails { Error } {
+        named(key)?
+        signed(bucket, .Put, key, [], expires)?
+    }
 
     fn upload_form(policy: Policy) -> Form fails { Error } {
         bucket.upload_form(policy, std.sys.Clock.wall()) catch {
@@ -132,6 +147,11 @@ priv fn delete_object(b: Bucket, key: str, timeout: http.ClientTimeout) needs { 
 /// `s3.sigv4`'s name for an endpoint it can't use.
 priv fn bad_endpoint(endpoint: str) -> Error {
     .Signing(s3.sigv4.Error { kind: .InvalidUrl, message: "the endpoint isn't http(s)://host[:port]: ${endpoint}" })
+}
+
+/// `check_key`, for the server's own requests and part URLs.
+priv fn named(key: str) fails { Error } {
+    check_key(key) catch { s3.sigv4.Error { kind, message } => fail .Signing(s3.sigv4.Error { kind, message: message.clone() }) }
 }
 
 /// A URL presigned from now.

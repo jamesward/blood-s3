@@ -79,3 +79,11 @@ test "a memory upload is made of the parts that came, in any order, and then it'
         assert UploadsCtrl.file("show 1/bo.webm").is_none()
     }
 }
+
+test "memory refuses an empty key too" {
+    provide { Objects.Memory, Uploads.Memory } {
+        assert try { Objects.put("", std.bytes.of_str("a").view_of(), "text/plain")? } is .Err(.Signing(_))
+        assert try { Objects.get_url("", Overrides {}, 60)? } is .Err(.Signing(_))
+        assert try { Uploads.start("", "video/webm")? } is .Err(.Signing(_))
+    }
+}
